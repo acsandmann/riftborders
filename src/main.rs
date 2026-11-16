@@ -8,12 +8,37 @@ use std::{
     path::PathBuf,
     sync::atomic::Ordering,
 };
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Placement {
+    #[default]
+    Outside,
+    Center,
+    Inside,
+}
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+enum CornerRadius {
+    Fixed(f64),
+    Mode(String),
+}
+impl CornerRadius {
+    fn fixed(&self) -> Option<f64> {
+        match self {
+            Self::Fixed(n) => Some(*n),
+            Self::Mode(_) => None,
+        }
+    }
+}
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    exclude_apps: Vec<String>,
+    enabled: bool,
+    placement: Placement,
     width: f64,
-    corner_radius: f64,
+    corner_radius: CornerRadius,
     color: String,
     #[serde(skip)]
     rgba: [f64; 4],
@@ -21,8 +46,11 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            exclude_apps: Vec::new(),
+            enabled: true,
+            placement: Placement::Outside,
             width: 3.,
-            corner_radius: 10.,
+            corner_radius: CornerRadius::Mode("auto".into()),
             color: "#39a7ffff".into(),
             rgba: [0.; 4],
         }
@@ -33,10 +61,12 @@ impl Config {
         let mut c: Self = toml::from_str(text)?;
         if !c.width.is_finite()
             || !(0.1..=100.).contains(&c.width)
-            || !c.corner_radius.is_finite()
-            || !(0.0..=500.).contains(&c.corner_radius)
+            || match &c.corner_radius {
+                CornerRadius::Fixed(n) => !n.is_finite() || !(0.0..=500.).contains(n),
+                CornerRadius::Mode(s) => s != "auto",
+            }
         {
-            return Err("width must be 0.1–100 and corner_radius 0–500".into());
+            return Err("width must be 0.1–100 and corner_radius 0–500 or \"auto\"".into());
         }
         let hex = c
             .color
@@ -69,17 +99,17 @@ impl State {
         if dirty == 0 {
             return Ok(());
         }
-        if dirty & 8 != 0 {
+        if dirty & skylight::DISPLAYS_CHANGED != 0 {
             skylight::invalidate_displays();
         }
-        if dirty & 16 != 0 {
+        if dirty & skylight::INVALIDATE != 0 {
             self.border.update(None, false)?;
             self.border.invalidate();
             self.notifications.track(0, Some(&[]))?;
             self.target = None;
         }
-        if dirty & 96 != 0 {
-            let active = self.overview.update(dirty & 64 != 0);
+        if dirty & (skylight::OVERVIEW | skylight::RESCAN) != 0 {
+            let active = self.overview.update(dirty & skylight::RESCAN != 0);
             if active != self.mission_control && skylight::TRACE.load(Ordering::Relaxed) {
                 eprintln!("mission_control={active}");
             }
@@ -89,19 +119,19 @@ impl State {
             self.border.update(None, false)?;
             return Ok(());
         }
-        let focus = if dirty & 2 != 0 && !skylight::SLEEPING.load(Ordering::Acquire) {
+        let focus = if dirty & skylight::FOCUS != 0 && !skylight::SLEEPING.load(Ordering::Acquire) {
             skylight::focused(self.border.id())
         } else {
             None
         };
         let target = if skylight::SLEEPING.load(Ordering::Acquire) {
             None
-        } else if dirty & 2 != 0 {
+        } else if dirty & skylight::FOCUS != 0 {
             focus.as_ref().and_then(|f| f.target)
         } else {
             self.target.and_then(skylight::refresh)
         };
-        let windows = if dirty & 2 != 0 {
+        let windows = if dirty & skylight::FOCUS != 0 {
             Some(focus.as_ref().map_or(&[][..], |f| f.windows.as_slice()))
         } else {
             None
@@ -117,7 +147,7 @@ impl State {
         if skylight::TRACE.load(Ordering::Relaxed) {
             eprintln!("reconcile dirty={dirty} target={target:?}");
         }
-        self.border.update(target, dirty & 4 != 0)?;
+        self.border.update(target, dirty & skylight::ORDER != 0)?;
         self.target = target;
         Ok(())
     }
@@ -142,6 +172,12 @@ fn run() -> Result<()> {
     let mut path = std::env::var_os("HOME")
         .map(PathBuf::from)
         .map(|p| p.join(".config/riftborders/config.toml"));
+    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        path = Some(base.join("riftborders/config.toml"));
+    }
     let mut explicit = false;
     let mut install = false;
     let mut args = std::env::args().skip(1);
@@ -182,6 +218,7 @@ fn run() -> Result<()> {
         Ordering::Relaxed,
     );
     let config = Config::parse(&text)?;
+    skylight::set_exclusions(config.exclude_apps.clone());
     let border = border::Border::new(config)?;
     skylight::OWN.store(border.id(), Ordering::Relaxed);
     let mut state = Box::new(State {

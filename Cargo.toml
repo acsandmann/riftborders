@@ -5,6 +5,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication"] }
 cgs = { git = "https://github.com/acsandmann/cgs", rev = "bd7cdbc171904e7d6057cac074afbd72ce5c1bf9" }
 objc2 = "0.6.2"
 objc2-core-foundation = { version = "0.3.2", features = ["CFMachPort", "CFRunLoop", "CFFileDescriptor", "CFNumber", "CFArray"] }

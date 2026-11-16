@@ -7,10 +7,10 @@ use objc2_core_graphics::CGColor;
 use objc2_quartz_core::{CALayer, kCACornerCurveContinuous};
 
 pub fn exterior(r: CGRect, width: f64, scale: f64) -> CGRect {
-    let x = (r.origin.x * scale).floor() / scale - width;
-    let y = (r.origin.y * scale).floor() / scale - width;
-    let right = ((r.origin.x + r.size.width) * scale).ceil() / scale + width;
-    let bottom = ((r.origin.y + r.size.height) * scale).ceil() / scale + width;
+    let x = ((r.origin.x - width) * scale).floor() / scale;
+    let y = ((r.origin.y - width) * scale).floor() / scale;
+    let right = ((r.origin.x + r.size.width + width) * scale).ceil() / scale;
+    let bottom = ((r.origin.y + r.size.height + width) * scale).ceil() / scale;
     CGRect::new(CGPoint::new(x, y), CGSize::new(right - x, bottom - y))
 }
 
@@ -37,6 +37,7 @@ pub struct Border {
     applied: Option<(Target, CGRect)>,
     config: Config,
     visible: bool,
+    radius: f64,
 }
 impl Border {
     pub fn new(config: Config) -> Result<Self> {
@@ -67,6 +68,7 @@ impl Border {
             applied: None,
             config,
             visible: false,
+            radius: 10.,
         })
     }
     pub fn id(&self) -> u32 {
@@ -76,7 +78,7 @@ impl Border {
         self.applied = None;
     }
     pub fn update(&mut self, target: Option<Target>, reorder: bool) -> Result<()> {
-        let Some(t) = target else {
+        let Some(t) = target.filter(|_| self.config.enabled) else {
             if self.visible {
                 // Overview compositing can retain the bound CA tree even after
                 // the SkyLight window is ordered out. Hide both representations.
@@ -90,18 +92,32 @@ impl Border {
             return Ok(());
         };
         let width = (self.config.width * t.scale).round().max(1.) / t.scale;
-        let frame = exterior(t.frame, width, t.scale);
+        let expansion = match self.config.placement {
+            crate::Placement::Outside => width,
+            crate::Placement::Center => width / 2.,
+            crate::Placement::Inside => 0.,
+        };
+        let frame = exterior(t.frame, expansion, t.scale);
         if self.visible && self.applied == Some((t, frame)) && !reorder {
             return Ok(());
         }
         let old = self.applied;
+        let radius_changed = old.is_none_or(|(p, _)| p.id != t.id);
+        if radius_changed {
+            self.radius = self
+                .config
+                .corner_radius
+                .fixed()
+                .unwrap_or_else(|| crate::skylight::corner_radius(t.id).unwrap_or(10.));
+        }
         let (resize, order) = changes(old, t, frame, reorder || !self.visible);
         if old.is_none_or(|(p, _)| p.space != t.space) {
             self.window.order_out()?;
             crate::skylight::move_to_space(self.window.id(), t.space)?;
         }
         let tx = WindowTransaction::new()?;
-        let layer_change = (resize || !self.visible).then(LayerTransaction::disabled);
+        let layer_change =
+            (resize || radius_changed || !self.visible).then(LayerTransaction::disabled);
         if !self.visible {
             self.layer.setHidden(false);
         }
@@ -110,8 +126,6 @@ impl Border {
             self.layer.setFrame(bounds);
             self.layer.setContentsScale(t.scale);
             self.layer.setBorderWidth(width);
-            self.layer
-                .setCornerRadius(self.config.corner_radius + width);
             if old.is_none_or(|(p, _)| p.scale != t.scale) {
                 self.surface.set_scale(t.scale)?;
                 self.window.set_resolution(t.scale)?;
@@ -121,9 +135,19 @@ impl Border {
         } else if old.is_none_or(|(_, r)| r.origin != frame.origin) {
             tx.move_window(&self.window, frame.origin);
         }
+        if resize || radius_changed {
+            self.layer.setCornerRadius(if self.radius == 0. {
+                0.
+            } else {
+                self.radius + expansion
+            });
+        }
         drop(layer_change);
-        if resize || !self.visible {
+        if resize || radius_changed || !self.visible {
             self.surface.flush();
+        }
+        if old.is_none_or(|(p, _)| p.id != t.id || p.sublevel != t.sublevel) {
+            self.window.set_sublevel(t.sublevel.saturating_add(1))?;
         }
         if order {
             if old.is_none_or(|(p, _)| p.level != t.level) {
@@ -161,6 +185,7 @@ mod tests {
             frame,
             scale: 2.,
             level: 0,
+            sublevel: 0,
         };
         let old = Some((t, frame));
         let moved = CGRect::new(CGPoint::new(10., 20.), frame.size);

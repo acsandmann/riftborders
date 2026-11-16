@@ -44,6 +44,7 @@ unsafe extern "C" {
         windows: *const CFArray<CFNumber>,
     ) -> *mut CFArray<CFNumber>;
     fn SLSMoveWindowsToManagedSpace(cid: i32, windows: *const CFArray<CFNumber>, space: u64);
+    fn SLSGetWindowSubLevel(cid: i32, wid: u32) -> i32;
     fn SLSGetWindowLevel(cid: i32, wid: u32, level: *mut i32) -> i32;
     fn SLSGetWindowOwner(cid: i32, wid: u32, owner: *mut i32) -> i32;
     fn SLSConnectionGetPID(cid: i32, pid: *mut i32) -> i32;
@@ -71,6 +72,7 @@ pub struct Target {
     pub frame: CGRect,
     pub scale: f64,
     pub level: i32,
+    pub sublevel: i32,
 }
 unsafe fn owned(p: *mut CFType) -> Option<CFRetained<CFType>> {
     NonNull::new(p).map(|p| unsafe { CFRetained::from_raw(p) })
@@ -118,6 +120,38 @@ fn scale(frame: CGRect) -> f64 {
             .map_or(1., |(_, s)| s)
     })
 }
+thread_local! {
+    static EXCLUSIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static APP: std::cell::RefCell<(i32, Option<String>)> = const { std::cell::RefCell::new((0, None)) };
+}
+pub fn set_exclusions(ids: Vec<String>) {
+    EXCLUSIONS.with(|v| *v.borrow_mut() = ids);
+}
+fn excluded(owner: i32) -> bool {
+    EXCLUSIONS.with(|ids| {
+        let ids = ids.borrow();
+        if ids.is_empty() {
+            return false;
+        }
+        APP.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.0 != owner {
+                let mut pid = 0;
+                let bundle = if unsafe { SLSConnectionGetPID(owner, &mut pid) } == 0 {
+                    objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
+                        pid,
+                    )
+                    .and_then(|app| app.bundleIdentifier())
+                    .map(|id| id.to_string())
+                } else {
+                    None
+                };
+                *cache = (owner, bundle);
+            }
+            cache.1.as_ref().is_some_and(|id| ids.contains(id))
+        })
+    })
+}
 // Keep the focused app subscribed, so an untracked sibling can become key.
 pub struct Focus {
     pub target: Option<Target>,
@@ -133,6 +167,9 @@ pub fn focused(own: u32) -> Option<Focus> {
             || SLSGetConnectionIDForPSN(cid, &psn, &mut owner) != 0
             || owner == 0
         {
+            return None;
+        }
+        if excluded(owner) {
             return None;
         }
         let active = CGSGetActiveSpace(cid);
@@ -230,6 +267,7 @@ pub fn focused(own: u32) -> Option<Focus> {
                         frame,
                         scale: scale(frame),
                         level,
+                        sublevel: SLSGetWindowSubLevel(cid, id),
                     })
                 })();
                 target = selected;
@@ -352,7 +390,14 @@ pub fn refresh(mut t: Target) -> Option<Target> {
     t.scale = scale(t.frame);
     Some(t)
 }
-pub static DIRTY: AtomicU32 = AtomicU32::new(98);
+pub const GEOMETRY: u32 = 1;
+pub const FOCUS: u32 = 2;
+pub const ORDER: u32 = 4;
+pub const DISPLAYS_CHANGED: u32 = 8;
+pub const INVALIDATE: u32 = 16;
+pub const OVERVIEW: u32 = 32;
+pub const RESCAN: u32 = 64;
+pub static DIRTY: AtomicU32 = AtomicU32::new(FOCUS | OVERVIEW | RESCAN);
 pub static TRACKED: AtomicU32 = AtomicU32::new(0);
 
 pub static SLEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -406,7 +451,7 @@ extern "C" fn callback(event: u32, data: *mut c_void, len: usize, _ctx: *mut c_v
         if !CREATED.iter().any(|slot| {
             slot.compare_exchange(0, id, Ordering::Release, Ordering::Relaxed)
                 .is_ok()
-        }) && DIRTY.fetch_or(64, Ordering::Release) == 0
+        }) && DIRTY.fetch_or(RESCAN, Ordering::Release) == 0
         {
             wake();
         }
@@ -426,26 +471,26 @@ extern "C" fn callback(event: u32, data: *mut c_void, len: usize, _ctx: *mut c_v
         return;
     }
     let bits = if event == 103 {
-        30
+        FOCUS | ORDER | DISPLAYS_CHANGED | INVALIDATE
     } else if event == 804 && wid == Some(TRACKED.load(Ordering::Relaxed)) {
-        22
+        FOCUS | ORDER | INVALIDATE
     } else if event == 806 || event == 807 {
         if wid != Some(TRACKED.load(Ordering::Relaxed)) {
             return;
         }
-        1
+        GEOMETRY
     } else if matches!(
         event,
         804 | 808 | 811 | 815 | 816 | 1325 | 1326 | 1329 | 1401
     ) {
-        6
+        FOCUS | ORDER
     } else {
-        2
+        FOCUS
     };
     let bits = if matches!(event, 103 | 1401) {
-        bits | 96 // Rediscover existing backdrops after wake/Space changes.
+        bits | OVERVIEW | RESCAN // Rediscover existing backdrops after wake/Space changes.
     } else if matches!(event, 804 | 1325 | 1326) {
-        bits | 32
+        bits | OVERVIEW
     } else {
         bits
     };
@@ -458,7 +503,11 @@ unsafe extern "C-unwind" fn display_changed(
     _: CGDisplayChangeSummaryFlags,
     _: *mut c_void,
 ) {
-    if DIRTY.fetch_or(106, Ordering::Release) == 0 {
+    if DIRTY.fetch_or(
+        FOCUS | DISPLAYS_CHANGED | OVERVIEW | RESCAN,
+        Ordering::Release,
+    ) == 0
+    {
         wake();
     }
 }
@@ -635,6 +684,54 @@ fn wake() {
             (*(source as *const CFRunLoopSource)).signal();
             (*(runloop as *const CFRunLoop)).wake_up();
         }
+    }
+}
+
+// macOS 27 disassembly: (iterator, CFIndex) -> newly created CFArray.
+pub fn corner_radius(id: u32) -> Option<f64> {
+    type Get = unsafe extern "C" fn(*const CFType, isize) -> *mut CFArray<CFType>;
+    static GET: std::sync::OnceLock<Option<Get>> = std::sync::OnceLock::new();
+    let get = GET
+        .get_or_init(|| unsafe {
+            let p = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"SLSWindowIteratorGetResolvedCornerRadii".as_ptr(),
+            );
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, Get>(p))
+            }
+        })
+        .as_ref()?;
+    unsafe {
+        let ids = CFArray::from_retained_objects(&[CFNumber::new_i32(id as i32)]);
+        let query = owned(SLSWindowQueryWindows(
+            *G_CONNECTION,
+            (&*ids as *const CFArray<CFNumber>).cast(),
+            2,
+        ))?;
+        let iter = owned(SLSWindowQueryResultCopyWindows(&*query))?;
+        if SLSWindowIteratorGetCount(&*iter) <= 0 {
+            return None;
+        }
+        let values = CFRetained::from_raw(NonNull::new(get(&*iter, 0))?);
+        if !matches!(values.len(), 1 | 4) {
+            return None;
+        }
+        let mut radius: Option<f64> = None;
+        for value in values.iter() {
+            let n = value.downcast::<CFNumber>().ok()?.as_f64()?;
+            if !n.is_finite() || !(0.0..=500.).contains(&n) {
+                return None;
+            }
+            // Standard CALayer supports only a uniform radius.
+            if radius.is_some_and(|r| (r - n).abs() > 0.01) {
+                return None;
+            }
+            radius = Some(n);
+        }
+        radius
     }
 }
 
