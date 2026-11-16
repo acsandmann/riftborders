@@ -2,5 +2,19 @@
 name = "riftborders"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [dependencies]
+cgs = { git = "https://github.com/acsandmann/cgs", rev = "bd7cdbc171904e7d6057cac074afbd72ce5c1bf9" }
+objc2 = "0.6.2"
+objc2-core-foundation = { version = "0.3.2", features = ["CFMachPort", "CFRunLoop", "CFFileDescriptor", "CFNumber", "CFArray"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay", "CGDisplayConfiguration"] }
+objc2-quartz-core = "0.3.2"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
