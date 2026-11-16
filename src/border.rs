@@ -47,6 +47,7 @@ impl Border {
         let tx = LayerTransaction::disabled();
         layer.setFrame(rect);
         layer.setOpaque(false);
+        layer.setHidden(true);
         layer.setBackgroundColor(None);
         layer.setBorderColor(Some(&CGColor::new_generic_rgb(
             config.rgba[0],
@@ -77,6 +78,12 @@ impl Border {
     pub fn update(&mut self, target: Option<Target>, reorder: bool) -> Result<()> {
         let Some(t) = target else {
             if self.visible {
+                // Overview compositing can retain the bound CA tree even after
+                // the SkyLight window is ordered out. Hide both representations.
+                let layers = LayerTransaction::disabled();
+                self.layer.setHidden(true);
+                drop(layers);
+                self.surface.flush();
                 self.window.order_out()?;
                 self.visible = false;
             }
@@ -94,25 +101,34 @@ impl Border {
             crate::skylight::move_to_space(self.window.id(), t.space)?;
         }
         let tx = WindowTransaction::new()?;
+        let layer_change = (resize || !self.visible).then(LayerTransaction::disabled);
+        if !self.visible {
+            self.layer.setHidden(false);
+        }
         if resize {
             let bounds = CGRect::new(CGPoint::ZERO, frame.size);
-            let layers = LayerTransaction::disabled();
             self.layer.setFrame(bounds);
             self.layer.setContentsScale(t.scale);
             self.layer.setBorderWidth(width);
             self.layer
                 .setCornerRadius(self.config.corner_radius + width);
-            self.surface.set_scale(t.scale)?;
-            self.window.set_resolution(t.scale)?;
+            if old.is_none_or(|(p, _)| p.scale != t.scale) {
+                self.surface.set_scale(t.scale)?;
+                self.window.set_resolution(t.scale)?;
+            }
             tx.set_rounded_frame(&self.window, frame, 0.)?;
             self.surface.set_bounds_in(&tx, bounds);
-            drop(layers);
-            self.surface.flush();
         } else if old.is_none_or(|(_, r)| r.origin != frame.origin) {
             tx.move_window(&self.window, frame.origin);
         }
+        drop(layer_change);
+        if resize || !self.visible {
+            self.surface.flush();
+        }
         if order {
-            self.window.set_level(t.level)?;
+            if old.is_none_or(|(p, _)| p.level != t.level) {
+                self.window.set_level(t.level)?;
+            }
             tx.order_above(&self.window, &CgsWindow::from_existing(t.id));
         }
         tx.commit();
@@ -166,7 +182,7 @@ mod tests {
     fn native_resize_and_visibility_churn() {
         let config = Config::parse("").unwrap();
         let mut border = Border::new(config).unwrap();
-        let Some(mut target) = crate::skylight::focused(border.id()) else {
+        let Some(mut target) = crate::skylight::focused(border.id()).and_then(|f| f.target) else {
             panic!("requires a focused normal document window")
         };
         let start = std::time::Instant::now();
@@ -177,12 +193,92 @@ mod tests {
             border.update(Some(target), false).unwrap();
             if i % 10 == 0 {
                 border.update(None, false).unwrap();
+                assert!(
+                    border.layer.isHidden(),
+                    "ordering out must also hide the CA tree"
+                );
                 border.update(Some(target), false).unwrap();
+                assert!(!border.layer.isHidden(), "showing must restore the CA tree");
             }
         }
         eprintln!(
             "300 resize/move submissions and 30 hide/show cycles: {:?}",
             start.elapsed()
+        );
+        border.update(None, false).unwrap();
+    }
+    #[test]
+    #[ignore = "requires an unlocked desktop; prints WindowServer backing metadata"]
+    fn native_backing_allocation() {
+        use objc2_core_foundation::{CFDictionary, CFNumber, CFType};
+        use objc2_core_graphics::{
+            CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowMemoryUsage,
+        };
+        fn bytes(id: u32) -> i64 {
+            let info =
+                CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id).unwrap();
+            let typed = unsafe { info.cast_unchecked::<CFType>() };
+            let entry = typed.iter().next().unwrap();
+            let dictionary = entry.downcast_ref::<CFDictionary>().unwrap();
+            unsafe {
+                let value = dictionary
+                    .value((kCGWindowMemoryUsage as *const objc2_core_foundation::CFString).cast());
+                assert!(!value.is_null(), "window memory metadata missing");
+                (&*value.cast::<CFType>())
+                    .downcast_ref::<CFNumber>()
+                    .unwrap()
+                    .as_i64()
+                    .unwrap()
+            }
+        }
+        let mut border = Border::new(Config::parse("").unwrap()).unwrap();
+        border.window.order_above(None).unwrap();
+        let tiny = bytes(border.id());
+        border.window.order_out().unwrap();
+        let target = crate::skylight::focused(border.id())
+            .and_then(|f| f.target)
+            .expect("focused document required");
+        border.update(Some(target), false).unwrap();
+        let resized = bytes(border.id());
+        let ordered =
+            CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0).unwrap();
+        let ids: Vec<_> = unsafe { ordered.cast_unchecked::<CFType>() }
+            .iter()
+            .filter_map(|entry| {
+                let dict = entry.downcast_ref::<CFDictionary>()?;
+                let value = unsafe {
+                    dict.value(
+                        (objc2_core_graphics::kCGWindowNumber
+                            as *const objc2_core_foundation::CFString)
+                            .cast(),
+                    )
+                };
+                unsafe { value.cast::<CFType>().as_ref() }?
+                    .downcast_ref::<CFNumber>()?
+                    .as_i64()
+            })
+            .collect();
+        let overlay = ids
+            .iter()
+            .position(|&id| id == border.id() as i64)
+            .expect("overlay ordered in");
+        let document = ids
+            .iter()
+            .position(|&id| id == target.id as i64)
+            .expect("document ordered in");
+        assert_eq!(
+            overlay + 1,
+            document,
+            "overlay must be immediately above its cross-connection target"
+        );
+
+        let full = CgsWindow::new_compositor(target.frame, 0.).unwrap();
+        full.order_above(None).unwrap();
+        let cleared = bytes(full.id());
+        full.order_out().unwrap();
+        eprintln!(
+            "frame={:?}, scale={}, server window-memory metadata: tiny={} resized={} full-clear={} bytes",
+            target.frame.size, target.scale, tiny, resized, cleared
         );
         border.update(None, false).unwrap();
     }

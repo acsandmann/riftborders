@@ -2,7 +2,7 @@
 name = "riftborders"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "AGPL-3.0-only"
 
 [dependencies]
 cgs = { git = "https://github.com/acsandmann/cgs", rev = "bd7cdbc171904e7d6057cac074afbd72ce5c1bf9" }
@@ -18,3 +18,11 @@ toml = "0.9"
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSEvent", "NSGraphics"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry"] }
+
+[[test]]
+name = "native_focus"
+harness = false

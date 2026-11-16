@@ -4,6 +4,7 @@ use objc2_core_foundation::*;
 use serde::Deserialize;
 use std::{
     os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::atomic::Ordering,
 };
@@ -58,9 +59,12 @@ struct State {
     notifications: skylight::Notifications,
     border: border::Border,
     target: Option<skylight::Target>,
+    mission_control: bool,
+    overview: skylight::MissionControl,
 }
 impl State {
     fn update(&mut self) -> Result<()> {
+        skylight::trace_pending();
         let dirty = skylight::DIRTY.swap(0, Ordering::Acquire);
         if dirty == 0 {
             return Ok(());
@@ -71,18 +75,44 @@ impl State {
         if dirty & 16 != 0 {
             self.border.update(None, false)?;
             self.border.invalidate();
-            self.notifications.track(0)?;
+            self.notifications.track(0, Some(&[]))?;
             self.target = None;
         }
+        if dirty & 96 != 0 {
+            let active = self.overview.update(dirty & 64 != 0);
+            if active != self.mission_control && skylight::TRACE.load(Ordering::Relaxed) {
+                eprintln!("mission_control={active}");
+            }
+            self.mission_control = active;
+        }
+        if self.mission_control {
+            self.border.update(None, false)?;
+            return Ok(());
+        }
+        let focus = if dirty & 2 != 0 && !skylight::SLEEPING.load(Ordering::Acquire) {
+            skylight::focused(self.border.id())
+        } else {
+            None
+        };
         let target = if skylight::SLEEPING.load(Ordering::Acquire) {
             None
         } else if dirty & 2 != 0 {
-            skylight::focused(self.border.id())
+            focus.as_ref().and_then(|f| f.target)
         } else {
             self.target.and_then(skylight::refresh)
         };
-        if target.map(|t| t.id) != self.target.map(|t| t.id) {
-            self.notifications.track(target.map_or(0, |t| t.id))?;
+        let windows = if dirty & 2 != 0 {
+            Some(focus.as_ref().map_or(&[][..], |f| f.windows.as_slice()))
+        } else {
+            None
+        };
+        if let Err(error) = self
+            .notifications
+            .track(target.map_or(0, |t| t.id), windows)
+        {
+            self.border.update(None, false)?;
+            self.target = None;
+            return Err(error);
         }
         if skylight::TRACE.load(Ordering::Relaxed) {
             eprintln!("reconcile dirty={dirty} target={target:?}");
@@ -101,6 +131,8 @@ unsafe extern "C-unwind" fn perform(
     objc2::rc::autoreleasepool(|_| {
         if let Err(e) = state.update() {
             eprintln!("riftborders: {e}");
+            state.target = None;
+            let _ = state.notifications.track(0, Some(&[]));
             let _ = state.border.update(None, false);
         }
     });
@@ -111,12 +143,13 @@ fn run() -> Result<()> {
         .map(PathBuf::from)
         .map(|p| p.join(".config/riftborders/config.toml"));
     let mut explicit = false;
+    let mut install = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "riftborders [--config PATH]\nFocused window borders; no Accessibility permission required.\nConfig: ~/.config/riftborders/config.toml"
+                    "riftborders [--config PATH] [--install-launch-agent]\nFocused window borders; no Accessibility permission required.\nConfig: ~/.config/riftborders/config.toml"
                 );
                 return Ok(());
             }
@@ -124,6 +157,7 @@ fn run() -> Result<()> {
                 println!("riftborders {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--install-launch-agent" => install = true,
             "--config" => {
                 path = Some(args.next().ok_or("--config needs a path")?.into());
                 explicit = true;
@@ -131,6 +165,10 @@ fn run() -> Result<()> {
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
+    if install {
+        return install_launch_agent();
+    }
+    let _instance = instance_lock()?;
     let text = match path {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(t) => t,
@@ -150,6 +188,8 @@ fn run() -> Result<()> {
         border,
         notifications: skylight::Notifications::new()?,
         target: None,
+        mission_control: false,
+        overview: skylight::MissionControl::default(),
     });
     let runloop = CFRunLoop::current().ok_or("no run loop")?;
     let mut context = CFRunLoopSourceContext {
@@ -202,6 +242,56 @@ fn run() -> Result<()> {
     source.invalidate();
     drop(state);
     result
+}
+fn instance_lock() -> Result<std::fs::File> {
+    let directory = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
+        .join("Library/Caches/git.acsandmann.riftborders");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join("instance.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(
+            "another RiftBorders instance is running (or the instance lock is unavailable)".into(),
+        );
+    }
+    Ok(file)
+}
+fn install_launch_agent() -> Result<()> {
+    let escape = |path: PathBuf| -> Result<String> {
+        Ok(path
+            .to_str()
+            .ok_or("path is not valid UTF-8")?
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;"))
+    };
+    let executable = escape(std::env::current_exe()?.canonicalize()?)?;
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    let directory = home.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&directory)?;
+    std::fs::create_dir_all(home.join("Library/Logs"))?;
+    let error_log = escape(home.join("Library/Logs/riftborders.log"))?;
+    let path = directory.join("git.acsandmann.riftborders.plist");
+    std::fs::write(
+        &path,
+        include_str!("../packaging/git.acsandmann.riftborders.plist")
+            .replace("@EXECUTABLE@", &executable)
+            .replace("@ERROR_LOG@", &error_log),
+    )?;
+    println!(
+        "Installed {}. See README for launchctl commands.",
+        path.display()
+    );
+    Ok(())
 }
 fn main() {
     if let Err(e) = objc2::rc::autoreleasepool(|_| run()) {
