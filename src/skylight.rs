@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 
 pub use displays::{invalidate_displays, maximized, work_areas};
 pub use events::*;
-pub use focus::{ax_trusted, focused};
+pub use focus::{Focus, ax_trusted, focused};
 pub use mission_control::MissionControl;
 use objc2_core_foundation::{CFRetained, CFType, CGRect};
 pub use windows::*;
@@ -41,11 +41,15 @@ pub fn overlay_event(id: u32, flags: u32) -> bool {
 }
 
 pub(super) fn own_connection(owner: i32) -> bool {
-    if owner == *ffi::G_CONNECTION {
-        return true;
-    }
+    owner == *ffi::G_CONNECTION || connection_pid(owner) == Some(unsafe { libc::getpid() })
+}
+pub(super) fn connection_pid(owner: i32) -> Option<i32> {
     let mut pid = 0;
-    unsafe { ffi::SLSConnectionGetPID(owner, &mut pid) == 0 && pid == libc::getpid() }
+    (unsafe { ffi::SLSConnectionGetPID(owner, &mut pid) } == 0).then_some(pid)
+}
+fn process_name(pid: i32, bytes: &mut [u8]) -> Option<&[u8]> {
+    let len = unsafe { libc::proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    (len > 0).then(|| &bytes[..len as usize])
 }
 fn is_own(id: u32) -> bool { OVERLAYS.lock().unwrap().contains(&id) }
 

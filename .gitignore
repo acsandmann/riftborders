@@ -27,3 +27,12 @@ rustc-ice-*.txt
 # Added by cargo
 
 /target
+
+# Local benchmark runs and Python bytecode
+/benchmark/repeat/
+/benchmark/refresh/
+**/__pycache__/
+*.py[cod]
+
+# Packaged build
+/riftborders.zip

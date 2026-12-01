@@ -9,7 +9,7 @@ use objc2_quartz_core::{
 };
 
 use super::slices::{Key, ring_path};
-use super::{Look, Target, rect};
+use super::{Look, Target, local, rect};
 use crate::Result;
 use crate::config::Paint;
 use crate::skylight::OwnWindow;
@@ -95,12 +95,10 @@ impl Layers {
                 unsafe { &*CFRetained::as_ptr(&right).as_ptr().cast::<AnyObject>() },
             ]);
             unsafe { gradient.setColors(Some(&colors)) };
-        } else {
-            if let Some(gradient) = self.gradient.take() {
-                unsafe { gradient.setMask(None) };
-                gradient.removeFromSuperlayer();
-                self.root.addSublayer(&self.ring);
-            }
+        } else if let Some(gradient) = self.gradient.take() {
+            unsafe { gradient.setMask(None) };
+            gradient.removeFromSuperlayer();
+            self.root.addSublayer(&self.ring);
         }
     }
 
@@ -113,10 +111,10 @@ impl Layers {
 
     pub(super) fn layout(&mut self, ring: CGRect, frame: CGRect, target: Target, look: Look) {
         let bounds = CGRect::new(CGPoint::ZERO, frame.size);
-        let (color, pad) = match look.paint {
-            Paint::Solid(color) => (color, 0.),
-            Paint::Gradient { .. } => (0xffffffff, 0.),
-            Paint::Glow(color) => (color, 24.),
+        let pad = look.paint.padding();
+        let color = match look.paint {
+            Paint::Solid(color) | Paint::Glow(color) => color,
+            Paint::Gradient { .. } => 0xffffffff,
             _ => unreachable!("paint must be resolved"),
         };
         let ring = rect(
@@ -147,9 +145,10 @@ impl Layers {
             });
             vector.setFrame(CGRect::new(CGPoint::ZERO, ring.size));
             vector.setContentsScale(target.scale);
-            vector.setFillColor(Some(&cg_color(color)));
+            let color = cg_color(color);
+            vector.setFillColor(Some(&color));
             vector.setPath(Some(&ring_path(ring.size, look.width, look.radius, pad)));
-            vector.setShadowColor(Some(&cg_color(color)));
+            vector.setShadowColor(Some(&color));
             vector.setShadowOpacity(if pad > 0. { 1. } else { 0. });
             vector.setShadowRadius(10.);
             vector.setShadowOffset(CGSize::ZERO);
@@ -159,14 +158,7 @@ impl Layers {
             gradient.setContentsScale(target.scale);
         }
         if let Some(fill) = &self.fill {
-            fill.setFrame(rect(
-                target.frame.origin.x - frame.origin.x,
-                frame.origin.y + frame.size.height
-                    - target.frame.origin.y
-                    - target.frame.size.height,
-                target.frame.size.width,
-                target.frame.size.height,
-            ));
+            fill.setFrame(local(frame, target.frame));
             fill.setCornerRadius(look.target_radius);
         }
     }

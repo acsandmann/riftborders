@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering;
 
 use super::ffi::*;
-use super::windows::{Spaces, candidate, classify, classify_real, owner_of, plausible, query_ids};
-use super::{TRACE, Target, owned};
+use super::windows::{Spaces, candidate, classify, owner_of, plausible, query_ids};
+use super::{TRACE, Target, connection_pid, owned};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -18,11 +18,7 @@ pub fn ax_trusted() -> bool { unsafe { AXIsProcessTrusted() } }
 
 fn ax_window(owner: i32) -> Option<u32> {
     unsafe {
-        let mut pid = 0;
-        if SLSConnectionGetPID(owner, &mut pid) != 0 {
-            return None;
-        }
-        let app = owned(AXUIElementCreateApplication(pid))?;
+        let app = owned(AXUIElementCreateApplication(connection_pid(owner)?))?;
         if AXUIElementSetMessagingTimeout(&app, 0.025) != 0 {
             return None;
         }
@@ -42,26 +38,30 @@ fn ax_window(owner: i32) -> Option<u32> {
 }
 
 pub(super) fn app_allowed(config: &crate::Config, owner: i32) -> bool {
-    if config.exclude_apps.is_empty() && config.blacklist.is_empty() && config.whitelist.is_empty()
-    {
+    if !config.filters_apps() {
         return true;
     }
-    let mut pid = 0;
-    if unsafe { SLSConnectionGetPID(owner, &mut pid) } != 0 {
+    let Some(pid) = connection_pid(owner) else {
         return config.whitelist.is_empty();
-    }
+    };
     let running = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
     let bundle = running.as_ref().and_then(|app| app.bundleIdentifier()).map(|s| s.to_string());
+    if bundle.as_ref().is_some_and(|id| config.exclude_apps.contains(id)) {
+        return false;
+    }
+    if config.blacklist.is_empty() && config.whitelist.is_empty() {
+        return true;
+    }
     let name = running.as_ref().and_then(|app| app.localizedName()).map(|s| s.to_string());
     let mut bytes = [0u8; 256];
-    let len = unsafe { libc::proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
-    let process = (len > 0).then(|| String::from_utf8_lossy(&bytes[..len as usize]).into_owned());
+    let process = super::process_name(pid, &mut bytes).map(String::from_utf8_lossy);
     let matches = |list: &[String]| {
-        [&name, &process, &bundle].into_iter().flatten().any(|n| list.contains(n))
+        [name.as_deref(), process.as_deref(), bundle.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|name| list.iter().any(|item| item == name))
     };
-    !bundle.as_ref().is_some_and(|id| config.exclude_apps.contains(id))
-        && !matches(&config.blacklist)
-        && (config.whitelist.is_empty() || matches(&config.whitelist))
+    !matches(&config.blacklist) && (config.whitelist.is_empty() || matches(&config.whitelist))
 }
 
 // Keep the focused app subscribed, so an untracked sibling can become key.
@@ -69,14 +69,13 @@ pub(super) fn app_allowed(config: &crate::Config, owner: i32) -> bool {
 pub struct Focus {
     pub id: u32,
     pub owner: i32,
-    pub target: Option<Target>,
     pub windows: Vec<u32>,
 }
 pub fn focused(
     config: &crate::Config,
     visible_spaces: &Spaces,
     previous: Option<Target>,
-) -> Option<Focus> {
+) -> Option<(Focus, Option<Target>)> {
     unsafe {
         let cid = *G_CONNECTION;
         let mut psn = [0; 2];
@@ -86,13 +85,13 @@ pub fn focused(
             return None;
         }
         if psn == [0, 0] || visible_spaces.visible.is_empty() {
-            return Some(Focus::default());
+            return Some((Focus::default(), None));
         }
         if SLSGetConnectionIDForPSN(cid, &psn, &mut owner) != 0 || owner == 0 {
             return None;
         }
         if super::own_connection(owner) {
-            return Some(Focus::default());
+            return Some((Focus::default(), None));
         }
         let ax = config.ax_focus.then(|| ax_window(owner)).flatten().filter(|&id| id != 0);
         let spaces: Vec<_> =
@@ -126,8 +125,7 @@ pub fn focused(
             return None;
         }
         let mut windows = Vec::new();
-        let mut native = None;
-        let mut accessible = None;
+        let mut selected = None;
         let allowed = app_allowed(config, owner);
         for index in 0..count {
             if !SLSWindowIteratorAdvance(&*iter) {
@@ -137,67 +135,62 @@ pub fn focused(
             if id == 0 {
                 continue;
             }
-            if plausible(&iter) {
+            let plausible = plausible(&iter, id);
+            if plausible {
                 windows.push(id);
             }
             let is_ax = ax == Some(id);
-            if !is_ax && (native.is_some() || accessible.is_some()) {
+            if !is_ax && selected.is_some() {
                 continue;
             }
-            let real = candidate(&iter);
+            let real = candidate(&iter, id, plausible);
             if TRACE.load(Ordering::Relaxed) {
                 eprintln!(
-                    "focus wid={id} tags={:#x} attrs={:#x} level={} candidate={real:?}",
+                    "focus wid={id} tags={:#x} attrs={:#x} level={} candidate={:?}",
                     SLSWindowIteratorGetTags(&*iter),
                     SLSWindowIteratorGetAttributes(&*iter),
-                    SLSWindowIteratorGetLevel(&*iter)
+                    SLSWindowIteratorGetLevel(&*iter),
+                    real.map(|geometry| geometry.is_some())
                 );
             }
             // A valid AX identity is authoritative even if it is ineligible.
-            if !is_ax && real == Some(false) {
+            if !is_ax && matches!(real, Some(None)) {
                 continue;
             }
-            let target = if !allowed || real == Some(false) {
+            let target = if allowed {
+                classify(
+                    &iter,
+                    index as isize,
+                    visible_spaces,
+                    Some(owner),
+                    previous,
+                    real,
+                )
+            } else {
                 Some(None)
-            } else if real.is_none() {
-                None
-            } else {
-                classify_real(&iter, index as isize, visible_spaces, Some(owner), previous)
             };
-            if is_ax {
-                accessible = Some((id, target));
-            } else {
-                native = Some((id, target));
-            }
+            selected = Some((id, target));
         }
-        if let Some(id) = ax.filter(|_| accessible.is_none())
+        if let Some(id) = ax.filter(|id| selected.is_none_or(|(wid, _)| wid != *id))
             && owner_of(id) == Some(owner)
+            && let Some(iter) = query_ids([id])
+            && SLSWindowIteratorAdvance(&*iter)
+            && SLSWindowIteratorGetWindowID(&*iter) == id
         {
-            if let Some(iter) = query_ids([id])
-                && SLSWindowIteratorAdvance(&*iter)
-                && SLSWindowIteratorGetWindowID(&*iter) == id
-            {
-                accessible = Some((
-                    id,
-                    if allowed {
-                        classify(&iter, 0, visible_spaces, Some(owner), previous)
-                    } else {
-                        Some(None)
-                    },
-                ));
-            }
+            let target = if allowed {
+                let geometry = candidate(&iter, id, plausible(&iter, id));
+                classify(&iter, 0, visible_spaces, Some(owner), previous, geometry)
+            } else {
+                Some(None)
+            };
+            selected = Some((id, target));
         }
-        let (id, target) = accessible.or(native).unwrap_or((0, Some(None)));
+        let (id, target) = selected.unwrap_or((0, Some(None)));
         if id != 0 {
             windows.push(id);
         }
         windows.sort_unstable();
         windows.dedup();
-        Some(Focus {
-            id,
-            owner,
-            target: target?,
-            windows,
-        })
+        Some((Focus { id, owner, windows }, target?))
     }
 }

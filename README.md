@@ -25,6 +25,10 @@ and two-stop gradients across opposite corners. Background fills apply with
 `order=below`. Lists accept comma-separated app names, executable names, or
 bundle IDs.
 
+## Benchmarks
+
+[Benchmark charts and reproduction guide](benchmark/README.md).
+
 ## license
 
 AGPL-3.0-only

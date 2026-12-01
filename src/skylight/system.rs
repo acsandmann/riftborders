@@ -13,9 +13,7 @@ pub const APPEARANCE: u32 = 1 << 11;
 pub static LOCKED: AtomicBool = AtomicBool::new(false);
 static OBSERVER: u8 = 0;
 
-thread_local! {
-    static COLORS: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
-}
+thread_local! { static COLORS: Cell<Option<(u32, bool)>> = const { Cell::new(None) }; }
 
 pub fn invalidate_appearance() { COLORS.set(None); }
 pub fn colors() -> (u32, bool) {

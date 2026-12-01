@@ -83,9 +83,7 @@ pub(super) struct Key {
     pixels: [usize; 2],
     edges: [usize; 2],
 }
-thread_local! {
-    static CACHE: RefCell<VecDeque<(Key, CFRetained<CGImage>)>> = const { RefCell::new(VecDeque::new()) };
-}
+thread_local! { static CACHE: RefCell<VecDeque<(Key, CFRetained<CGImage>)>> = const { RefCell::new(VecDeque::new()) }; }
 impl Key {
     pub(super) fn new(
         size: CGSize,

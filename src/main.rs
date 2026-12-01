@@ -43,38 +43,32 @@ fn run() -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
     let directory = commands::directory(&home)?;
     let socket = directory.join("commands");
-    if let Some(op) = operation {
+    let reply = if let Some(op) = operation {
         if path.is_some() || !options.is_empty() {
             return Err("commands do not accept startup options".into());
         }
-        if let Some(reply) = commands::send(&socket, &op, false)? {
-            if !reply.is_empty() {
-                println!("{reply}");
-            }
-        } else if op == "config" {
-            println!(
+        match commands::send(&socket, &op, false)? {
+            Some(reply) => reply,
+            None if op == "config" => format!(
                 "{:#?}",
                 Config::read(&Config::path(&home, None)?, false, &[], legacy)?
-            );
-        } else if op == "status" || op == "doctor" {
-            println!("stopped");
-        } else {
-            return Err("RiftBorders is not running".into());
+            ),
+            None if op == "status" || op == "doctor" => "stopped".into(),
+            None => return Err("RiftBorders is not running".into()),
         }
-        return Ok(());
-    }
-    let Some(_lock) = commands::instance_lock(&directory)? else {
+    } else if let Some(_lock) = commands::instance_lock(&directory)? {
+        return daemon::run(&home, path.as_deref(), &options, socket, legacy);
+    } else {
         if path.is_some() || options.is_empty() {
             return Err("RiftBorders is already running".into());
         }
-        let reply = commands::send(&socket, &options.join("\0"), true)?
-            .ok_or("daemon command socket unavailable")?;
-        if !reply.is_empty() {
-            println!("{reply}");
-        }
-        return Ok(());
+        commands::send(&socket, &options.join("\0"), true)?
+            .ok_or("daemon command socket unavailable")?
     };
-    daemon::run(&home, path.as_deref(), &options, socket, legacy)
+    if !reply.is_empty() {
+        println!("{reply}");
+    }
+    Ok(())
 }
 
 fn main() {

@@ -24,14 +24,6 @@ pub enum CornerRadius {
     Fixed(f64),
     Mode(RadiusMode),
 }
-impl CornerRadius {
-    pub fn fixed(&self) -> Option<f64> {
-        match self {
-            Self::Fixed(n) => Some(*n),
-            Self::Mode(RadiusMode::Auto) => None,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -83,7 +75,6 @@ pub struct Style {
     width: Option<f64>,
     corner_radius: Option<CornerRadius>,
     placement: Option<Placement>,
-    #[serde(rename = "order")]
     order: Option<Order>,
     hidpi: Option<bool>,
 }
@@ -99,14 +90,28 @@ enum Order {
 struct Solid(#[serde(deserialize_with = "paint::solid")] u32);
 
 impl Style {
-    pub fn resolve(self, mut base: Style) -> Style {
-        base.merge(self);
-        base
+    pub fn resolve(self, base: Self) -> Self {
+        Self {
+            active: self.active.or(base.active),
+            inactive: self.inactive.or(base.inactive),
+            background: self.background.or(base.background),
+            width: self.width.or(base.width),
+            corner_radius: self.corner_radius.or(base.corner_radius),
+            placement: self.placement.or(base.placement),
+            order: self.order.or(base.order),
+            hidpi: self.hidpi.or(base.hidpi),
+        }
     }
 
     pub fn width(self) -> f64 { self.width.unwrap_or(3.) }
 
-    pub fn radius(self) -> Option<f64> { self.corner_radius.and_then(|r| r.fixed()) }
+    pub fn radius(self) -> Option<f64> {
+        if let Some(CornerRadius::Fixed(n)) = self.corner_radius {
+            Some(n)
+        } else {
+            None
+        }
+    }
 
     pub fn placement(self) -> Placement { self.placement.unwrap_or(Placement::Center) }
 
@@ -128,17 +133,6 @@ impl Style {
     pub fn draws(self, focused: bool) -> bool {
         self.paint(focused).visible() || (self.below() && self.background() >> 24 != 0)
     }
-
-    pub fn merge(&mut self, patch: Self) {
-        self.active = patch.active.or(self.active);
-        self.inactive = patch.inactive.or(self.inactive);
-        self.background = patch.background.or(self.background);
-        self.width = patch.width.or(self.width);
-        self.corner_radius = patch.corner_radius.or(self.corner_radius);
-        self.placement = patch.placement.or(self.placement);
-        self.order = patch.order.or(self.order);
-        self.hidpi = patch.hidpi.or(self.hidpi);
-    }
 }
 
 pub struct Update {
@@ -147,6 +141,10 @@ pub struct Update {
 }
 
 impl Config {
+    pub fn filters_apps(&self) -> bool {
+        !(self.exclude_apps.is_empty() && self.blacklist.is_empty() && self.whitelist.is_empty())
+    }
+
     fn janky() -> Self {
         Self {
             style: Style {
@@ -217,18 +215,23 @@ impl Config {
     }
 
     fn update(&mut self, mut table: toml::Table, window: Option<u32>) -> Result<Update> {
-        fn take<T: serde::de::DeserializeOwned>(
-            table: &mut toml::Table,
-            key: &str,
-        ) -> Result<Option<T>> {
-            Ok(table.remove(key).map(|value| value.try_into()).transpose()?)
+        let mut next = None;
+        // One list defines the global-only keys and their typed decoding. Unknown keys still go to Style.
+        macro_rules! globals {
+            ($($field:ident),+ $(,)?) => { $(
+                if let Some(value) = table.remove(stringify!($field)) {
+                    next.get_or_insert_with(|| self.clone()).$field = value.try_into()?;
+                }
+            )+ };
         }
-        let enabled = take(&mut table, "enabled")?;
-        let ax_focus = take(&mut table, "ax_focus")?;
-        let suppress_maximized = take(&mut table, "suppress_maximized")?;
-        let exclude_apps = take(&mut table, "exclude_apps")?;
-        let blacklist = take(&mut table, "blacklist")?;
-        let whitelist = take(&mut table, "whitelist")?;
+        globals!(
+            enabled,
+            ax_focus,
+            suppress_maximized,
+            exclude_apps,
+            blacklist,
+            whitelist
+        );
         let style: Style = toml::Value::Table(table).try_into()?;
         let resolved = style.resolve(self.style);
         if !(0.1..=100.).contains(&resolved.width())
@@ -236,30 +239,13 @@ impl Config {
         {
             return Err("width must be 0.1–100 and corner_radius 0–500 or auto".into());
         }
-        if window.is_some() {
-            if enabled.is_some()
-                || ax_focus.is_some()
-                || suppress_maximized.is_some()
-                || exclude_apps.is_some()
-                || blacklist.is_some()
-                || whitelist.is_some()
-            {
-                return Err("apply-to only accepts style options".into());
+        if window.is_none() {
+            if let Some(next) = next {
+                *self = next;
             }
-        } else {
             self.style = resolved;
-            self.enabled = enabled.unwrap_or(self.enabled);
-            self.ax_focus = ax_focus.unwrap_or(self.ax_focus);
-            self.suppress_maximized = suppress_maximized.unwrap_or(self.suppress_maximized);
-            if let Some(apps) = exclude_apps {
-                self.exclude_apps = apps;
-            }
-            if let Some(apps) = blacklist {
-                self.blacklist = apps;
-            }
-            if let Some(apps) = whitelist {
-                self.whitelist = apps;
-            }
+        } else if next.is_some() {
+            return Err("apply-to only accepts style options".into());
         }
         Ok(Update { window, style })
     }
@@ -304,19 +290,17 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn config_contract() {
-        let c = super::Config::parse("color = '#ff000080'\nwidth = 4").unwrap();
-        assert_eq!(c.style.paint(true), super::Paint::Solid(0x80ff0000));
-        for text in [
-            "width = -1",
-            "width = nan",
-            "color = '#oops'",
-            "unknown = 1",
-        ] {
-            assert!(super::Config::parse(text).is_err());
-        }
+#[test]
+fn config_contract() {
+    let c = Config::parse("color = '#ff000080'\nwidth = 4").unwrap();
+    assert_eq!(c.style.paint(true), Paint::Solid(0x80ff0000));
+    for text in [
+        "width = -1",
+        "width = nan",
+        "color = '#oops'",
+        "unknown = 1",
+    ] {
+        assert!(Config::parse(text).is_err());
     }
 }
 
@@ -327,8 +311,7 @@ fn per_window_style_changes_compose_and_inherit_global_updates() {
     let width = changed.apply(["apply-to=123", "width=8"]).unwrap();
     let color = changed.apply(["apply-to=123", "color=#ff0000"]).unwrap();
     assert_eq!(width.window, color.window);
-    let mut styles = width.style;
-    styles.merge(color.style);
+    let styles = color.style.resolve(width.style);
     let global = Config::parse("width = 4\norder = 'below'\nhidpi = false").unwrap();
     let resolved = styles.resolve(global.style);
     assert_eq!(resolved.width(), 8.);

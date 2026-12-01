@@ -3,9 +3,7 @@ use std::cell::RefCell;
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::*;
 
-thread_local! {
-    static DISPLAYS: RefCell<Vec<(CGRect, f64)>> = const { RefCell::new(Vec::new()) };
-}
+thread_local! { static DISPLAYS: RefCell<Vec<(CGRect, f64)>> = const { RefCell::new(Vec::new()) }; }
 pub fn invalidate_displays() { DISPLAYS.with_borrow_mut(Vec::clear); }
 pub(super) fn with_displays<T>(read: impl FnOnce(&[(CGRect, f64)]) -> T) -> T {
     DISPLAYS.with_borrow_mut(|displays| {
@@ -32,9 +30,6 @@ pub(super) fn with_displays<T>(read: impl FnOnce(&[(CGRect, f64)]) -> T) -> T {
     })
 }
 
-pub(super) fn display_scale(frame: CGRect) -> Option<f64> {
-    display_for(frame).map(|(_, scale)| scale)
-}
 pub(super) fn display_for(frame: CGRect) -> Option<(CGRect, f64)> {
     fn overlap(a: f64, aw: f64, b: f64, bw: f64) -> f64 {
         ((a + aw).min(b + bw) - a.max(b)).max(0.)

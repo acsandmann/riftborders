@@ -1,6 +1,7 @@
 use super::displays::{display_for, overview_display};
 use super::ffi::*;
-use super::owner_of;
+use super::windows::window_bounds;
+use super::{connection_pid, owner_of};
 
 // Track only WindowManager's Spaces bar/backdrop; keep their last good state
 // until a successful observation or removal notification supersedes it.
@@ -17,16 +18,14 @@ impl MissionControl {
             })
         });
         let created = |id| events.iter().any(|&(wid, flags)| wid == id && flags & CREATED != 0);
-        let ids: Vec<_> = snapshot
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .chain(events.iter().map(|&(id, _)| id).filter(|&id| created(id)))
-            .collect();
-        if !ids.is_empty() {
-            if let Some(iter) = query_ids(ids.iter().copied()) {
-                if snapshot.is_some() {
-                    self.0.retain(|(id, _)| ids.contains(id));
+        let ids =
+            snapshot.unwrap_or_default().iter().copied().chain(
+                events.iter().filter_map(|&(id, flags)| (flags & CREATED != 0).then_some(id)),
+            );
+        if ids.clone().next().is_some() {
+            if let Some(iter) = query_ids(ids) {
+                if let Some(snapshot) = snapshot {
+                    self.0.retain(|(id, _)| snapshot.contains(id) || created(*id));
                 }
                 unsafe {
                     while SLSWindowIteratorAdvance(&*iter) {
@@ -53,8 +52,7 @@ impl MissionControl {
                 None => pending = true,
             }
         }
-        let after: Vec<_> = self.0.iter().filter_map(|(_, rect)| *rect).collect();
-        (before != after, pending)
+        (self.0.iter().filter_map(|(_, rect)| *rect).ne(before), pending)
     }
 
     pub fn covers(&self, frame: CGRect) -> bool {
@@ -65,7 +63,7 @@ impl MissionControl {
 fn marker(id: u32) -> Option<Option<CGRect>> {
     unsafe {
         let cid = *G_CONNECTION;
-        let (mut level, mut ordered, mut bounds) = (0, 0, CGRect::ZERO);
+        let (mut level, mut ordered) = (0, 0);
         if SLSGetWindowLevel(cid, id, &mut level) != 0
             || SLSWindowIsOrderedIn(cid, id, &mut ordered) != 0
         {
@@ -74,21 +72,13 @@ fn marker(id: u32) -> Option<Option<CGRect>> {
         if !matches!(level, 14 | 19) || ordered == 0 {
             return Some(None);
         }
-        if SLSGetWindowBounds(cid, id, &mut bounds) != 0 {
-            return None;
-        }
-        Some(overview_display(bounds, level == 14))
+        Some(overview_display(window_bounds(id)?, level == 14))
     }
 }
 fn window_manager(id: u32) -> bool {
-    let Some(owner) = owner_of(id) else {
+    let Some(pid) = owner_of(id).and_then(connection_pid) else {
         return false;
     };
-    unsafe {
-        let mut pid = 0;
-        let mut name = [0u8; 64];
-        SLSConnectionGetPID(owner, &mut pid) == 0
-            && libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) == 13
-            && &name[..13] == b"WindowManager"
-    }
+    let mut name = [0u8; 64];
+    super::process_name(pid, &mut name) == Some(b"WindowManager".as_slice())
 }

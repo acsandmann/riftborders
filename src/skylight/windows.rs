@@ -2,30 +2,26 @@ use std::ptr::NonNull;
 
 use objc2_core_graphics::*;
 
-use super::displays::{display_for, display_scale, with_displays};
+use super::displays::{display_for, with_displays};
 use super::ffi::*;
 use super::focus::app_allowed;
 use super::{Target, is_own, owned};
 
-fn memberships(ids: &[u32]) -> Option<CFRetained<CFArray<CFNumber>>> {
-    let numbers: Vec<_> = ids.iter().map(|&id| CFNumber::new_i32(id as i32)).collect();
-    let array = CFArray::from_retained_objects(&numbers);
-    unsafe {
-        NonNull::new(SLSCopySpacesForWindows(*G_CONNECTION, 7, &*array))
-            .map(|p| CFRetained::from_raw(p))
-    }
+fn window_array(id: u32) -> CFRetained<CFArray<CFNumber>> {
+    CFArray::from_retained_objects(&[CFNumber::new_i32(id as i32)])
+}
+
+fn memberships(windows: &CFArray<CFNumber>) -> Option<CFRetained<CFArray<CFNumber>>> {
+    let ptr = NonNull::new(unsafe { SLSCopySpacesForWindows(*G_CONNECTION, 7, windows) })?;
+    Some(unsafe { CFRetained::from_raw(ptr) })
 }
 
 pub fn move_to_space(id: u32, space: u64) -> crate::Result<()> {
-    let windows = CFArray::from_retained_objects(&[CFNumber::new_i32(id as i32)]);
-    unsafe {
-        SLSMoveWindowsToManagedSpace(*G_CONNECTION, &*windows, space);
-    }
-    let actual = unsafe {
-        NonNull::new(SLSCopySpacesForWindows(*G_CONNECTION, 7, &*windows))
-            .map(|ptr| CFRetained::from_raw(ptr))
-    };
-    if actual.is_some_and(|spaces| spaces.iter().any(|n| n.as_i64() == Some(space as i64))) {
+    let windows = window_array(id);
+    unsafe { SLSMoveWindowsToManagedSpace(*G_CONNECTION, &*windows, space) };
+    if memberships(&windows)
+        .is_some_and(|spaces| spaces.iter().any(|n| n.as_i64() == Some(space as i64)))
+    {
         Ok(())
     } else {
         Err("overlay did not reach target Space".into())
@@ -39,8 +35,7 @@ pub struct Spaces {
     displays: Vec<(CGRect, u64)>,
 }
 impl Spaces {
-    fn for_display(&self, frame: CGRect) -> Option<u64> {
-        let (display, _) = display_for(frame)?;
+    fn for_display(&self, display: CGRect) -> Option<u64> {
         self.displays.iter().find(|(bounds, _)| *bounds == display).map(|(_, id)| *id)
     }
 }
@@ -109,11 +104,11 @@ pub fn visible_spaces() -> Option<Spaces> {
 
 pub(super) fn query_ids(ids: impl IntoIterator<Item = u32>) -> Option<CFRetained<CFType>> {
     let ids: Vec<_> = ids.into_iter().map(|id| CFNumber::new_i32(id as i32)).collect();
-    let ids = CFArray::from_retained_objects(&ids);
+    let array = CFArray::from_retained_objects(&ids);
     unsafe {
         let query = owned(SLSWindowQueryWindows(
             *G_CONNECTION,
-            (&*ids as *const CFArray<CFNumber>).cast(),
+            (&*array as *const CFArray<CFNumber>).cast(),
             2,
         ))?;
         let iter = owned(SLSWindowQueryResultCopyWindows(&*query))?;
@@ -138,9 +133,8 @@ fn eligible(tags: u64, attributes: u64) -> bool {
         && (attributes & 2 != 0 || tags & (1 << 58) != 0)
 }
 
-pub(super) fn plausible(iter: &CFType) -> bool {
+pub(super) fn plausible(iter: &CFType, id: u32) -> bool {
     unsafe {
-        let id = SLSWindowIteratorGetWindowID(iter);
         id != 0
             && !is_own(id)
             && SLSWindowIteratorGetParentID(iter) == 0
@@ -164,23 +158,31 @@ fn valid_frame(frame: CGRect) -> bool {
         && frame.size.height > 1.
 }
 
-pub(super) fn candidate(iter: &CFType) -> Option<bool> {
-    if !plausible(iter) {
-        return Some(false);
+pub(super) type Geometry = (u32, CGRect, CGRect, f64);
+
+// None means a failed observation; Some(None) means definitively ineligible.
+pub(super) fn candidate(iter: &CFType, id: u32, plausible: bool) -> Option<Option<Geometry>> {
+    if !plausible {
+        return Some(None);
     }
     unsafe {
-        let id = SLSWindowIteratorGetWindowID(iter);
         let frame = SLSWindowIteratorGetBounds(iter);
-        if !valid_frame(frame) || display_scale(frame).is_none() {
-            return Some(false);
+        if !valid_frame(frame) {
+            return Some(None);
         }
+        let Some((display, scale)) = display_for(frame) else {
+            return Some(None);
+        };
         let mut ordered = 0;
         if SLSWindowIsOrderedIn(*G_CONNECTION, id, &mut ordered) != 0 {
             return None;
         }
+        if ordered == 0 {
+            return Some(None);
+        }
         let mut alpha = 1.;
         let transparent = SLSGetWindowAlpha(*G_CONNECTION, id, &mut alpha) == 0 && alpha <= 0.;
-        Some(ordered != 0 && !transparent)
+        Some((!transparent).then_some((id, frame, display, scale)))
     }
 }
 
@@ -190,29 +192,18 @@ pub(super) fn classify(
     spaces: &Spaces,
     owner: Option<i32>,
     known: Option<Target>,
+    geometry: Option<Option<Geometry>>,
 ) -> Option<Option<Target>> {
-    if !candidate(iter)? {
+    let Some((id, frame, display, scale)) = geometry? else {
         return Some(None);
-    }
-    classify_real(iter, index, spaces, owner, known)
-}
-
-pub(super) fn classify_real(
-    iter: &CFType,
-    index: isize,
-    spaces: &Spaces,
-    owner: Option<i32>,
-    known: Option<Target>,
-) -> Option<Option<Target>> {
+    };
     unsafe {
-        let id = SLSWindowIteratorGetWindowID(iter);
-        let frame = SLSWindowIteratorGetBounds(iter);
         let owner = owner.or_else(|| owner_of(id))?;
         if super::own_connection(owner) {
             return Some(None);
         }
         let sticky = SLSWindowIteratorGetTags(iter) & (1 << 11) != 0;
-        let memberships = memberships(&[id])?;
+        let memberships = memberships(&window_array(id))?;
         let candidates = || {
             memberships
                 .iter()
@@ -220,14 +211,13 @@ pub(super) fn classify_real(
                 .map(|n| n as u64)
                 .filter(|s| spaces.ids.contains(s))
         };
-        let preferred = sticky.then(|| spaces.for_display(frame)).flatten();
+        let preferred = sticky.then(|| spaces.for_display(display)).flatten();
         let Some(space) = preferred
             .filter(|p| candidates().any(|s| s == *p))
             .or_else(|| candidates().next())
         else {
             return Some(None);
         };
-        let scale = display_scale(frame).unwrap_or(0.);
         let radius = known
             .filter(|t| t.id == id && t.owner == owner && t.space == space)
             .and_then(|t| t.radius)
@@ -266,6 +256,7 @@ pub fn visible_windows(
         return Some(Vec::new());
     }
     let iter = query_ids(ids.iter().copied())?;
+    let filters = config.filters_apps();
     let mut apps = std::collections::HashMap::new();
     let mut targets = Vec::new();
     unsafe {
@@ -273,15 +264,20 @@ pub fn visible_windows(
             if !SLSWindowIteratorAdvance(&*iter) {
                 return None;
             }
-            let target = match classify(&iter, index as isize, spaces, None, None) {
+            let id = SLSWindowIteratorGetWindowID(&*iter);
+            let geometry = candidate(&iter, id, plausible(&iter, id));
+            let target = match classify(&iter, index as isize, spaces, None, None, geometry) {
                 Some(target) => target,
-                None if window_exists(SLSWindowIteratorGetWindowID(&*iter)) == Some(false) => {
+                None if window_exists(id) == Some(false) => {
                     continue;
                 }
                 None => return None,
             };
             if let Some(target) = target
-                && *apps.entry(target.owner).or_insert_with(|| app_allowed(config, target.owner))
+                && (!filters
+                    || *apps
+                        .entry(target.owner)
+                        .or_insert_with(|| app_allowed(config, target.owner)))
             {
                 targets.push(target);
             }
@@ -300,20 +296,23 @@ pub fn refresh_stacking(target: &mut Target) -> bool {
 }
 
 pub fn refresh_geometry(target: &mut Target, spaces: &Spaces) -> bool {
-    let mut frame = CGRect::ZERO;
-    if unsafe { SLSGetWindowBounds(*G_CONNECTION, target.id, &mut frame) } != 0
-        || !valid_frame(frame)
-    {
+    let Some(frame) = window_bounds(target.id).filter(|&frame| valid_frame(frame)) else {
         return false;
-    }
+    };
     target.frame = frame;
-    target.scale = display_scale(target.frame).unwrap_or(0.);
+    let display = display_for(frame);
+    target.scale = display.map_or(0., |(_, scale)| scale);
     if target.sticky
-        && let Some(space) = spaces.for_display(target.frame)
+        && let Some(space) = display.and_then(|(bounds, _)| spaces.for_display(bounds))
     {
         target.space = space;
     }
     true
+}
+
+pub(super) fn window_bounds(id: u32) -> Option<CGRect> {
+    let mut frame = CGRect::ZERO;
+    (unsafe { SLSGetWindowBounds(*G_CONNECTION, id, &mut frame) } == 0).then_some(frame)
 }
 
 // macOS 27 private API: (iterator, index) -> retained array of radii.

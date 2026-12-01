@@ -21,6 +21,15 @@ fn exterior(r: CGRect, width: f64, scale: f64) -> CGRect {
     rect(x, y, right - x, bottom - y)
 }
 
+fn local(frame: CGRect, target: CGRect) -> CGRect {
+    rect(
+        target.origin.x - frame.origin.x,
+        frame.origin.y + frame.size.height - target.origin.y - target.size.height,
+        target.size.width,
+        target.size.height,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Look {
     paint: Paint,
@@ -79,25 +88,20 @@ impl Border {
         reorder: bool,
         update: &mut Update,
     ) -> Result<()> {
-        let result = if let Some((target, style, focused)) = desired {
-            self.show(target, style, focused, reorder, update)
-        } else {
-            self.hide(update)
+        let result = match desired {
+            Some((target, style, focused)) => self.show(target, style, focused, reorder, update),
+            None if self.applied.take().is_some() => {
+                self.layers.as_ref().map_or(Ok(()), |layers| {
+                    update.layers();
+                    layers.hide()
+                })
+            }
+            None => Ok(()),
         };
         if result.is_err() {
             *self = Self::default();
         }
         result
-    }
-
-    fn hide(&mut self, update: &mut Update) -> Result<()> {
-        if self.applied.take().is_some()
-            && let Some(layers) = &self.layers
-        {
-            update.layers();
-            layers.hide()?;
-        }
-        Ok(())
     }
 
     fn show(
@@ -152,24 +156,14 @@ impl Border {
             return Ok(());
         }
 
-        let glow = if matches!(paint, Paint::Glow(_)) {
-            24.
-        } else {
-            0.
-        };
-        let frame = exterior(outline, glow, target.scale);
+        let frame = exterior(outline, paint.padding(), target.scale);
         let size_changed = old.is_none_or(|p| p.frame.size != frame.size);
         let scale_changed = old.is_none_or(|p| p.target.scale != target.scale);
         let space_changed =
             old.is_none_or(|p| (p.target.space, p.target.sticky) != (target.space, target.sticky));
         let appearance =
             old.is_none_or(|p| (p.look.paint, p.look.background) != (paint, look.background));
-        let ring = rect(
-            outline.origin.x - frame.origin.x,
-            frame.origin.y + frame.size.height - outline.origin.y - outline.size.height,
-            outline.size.width,
-            outline.size.height,
-        );
+        let ring = local(frame, outline);
         let layer_changes = size_changed
             || scale_changed
             || space_changed
@@ -179,10 +173,10 @@ impl Border {
         }
 
         self.applied = None;
-        if self.layers.is_none() {
-            self.layers = Some(Layers::new()?);
-        }
-        let layers = self.layers.as_mut().unwrap();
+        let layers = match &mut self.layers {
+            Some(layers) => layers,
+            slot => slot.insert(Layers::new()?),
+        };
         if space_changed && old.is_some() {
             layers.hide()?;
         }

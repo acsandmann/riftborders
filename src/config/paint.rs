@@ -21,12 +21,21 @@ impl Default for Paint {
 }
 
 impl Paint {
+    pub fn padding(self) -> f64 {
+        if matches!(self, Self::Glow(_)) {
+            24.
+        } else {
+            0.
+        }
+    }
+
     pub fn visible(self) -> bool {
         match self {
             Self::Solid(c) | Self::Glow(c) => c >> 24 != 0,
             Self::Accent => true,
-            Self::Appearance { light, dark } => (light | dark) >> 24 != 0,
-            Self::Gradient { left, right, .. } => (left | right) >> 24 != 0,
+            Self::Appearance { light, dark } | Self::Gradient { left: light, right: dark, .. } => {
+                (light | dark) >> 24 != 0
+            }
         }
     }
 

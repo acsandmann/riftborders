@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::Result;
-use crate::daemon::State;
 
 const LIMIT: usize = 16 * 1024;
 struct SocketPath(PathBuf);
@@ -127,7 +126,7 @@ impl Commands {
 
     pub fn fd(&self) -> i32 { self.socket.as_raw_fd() }
 
-    pub fn serve(&self, state: &mut State) {
+    pub fn serve(&self, command: impl FnOnce(&str) -> Result<String>) {
         let mut bytes = [0; LIMIT + 1];
         let Ok((count, from)) = self.socket.recv_from(&mut bytes) else {
             return;
@@ -138,9 +137,7 @@ impl Commands {
         let result = if count > LIMIT || count == 0 {
             Err("invalid command length".into())
         } else {
-            std::str::from_utf8(&bytes[..count])
-                .map_err(Into::into)
-                .and_then(|message| state.command(message))
+            std::str::from_utf8(&bytes[..count]).map_err(Into::into).and_then(command)
         };
         let reply = match result {
             Ok(message) if message.len() < LIMIT => format!("+{message}"),
