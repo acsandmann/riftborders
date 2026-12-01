@@ -5,15 +5,16 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "NSColor", "NSColorSpace", "NSScreen"] }
 cgs = { git = "https://github.com/acsandmann/cgs", rev = "bd7cdbc171904e7d6057cac074afbd72ce5c1bf9" }
 objc2 = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray"] }
 objc2-core-foundation = { version = "0.3.2", features = ["CFMachPort", "CFRunLoop", "CFFileDescriptor", "CFNumber", "CFArray"] }
 objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay", "CGDisplayConfiguration"] }
-objc2-quartz-core = "0.3.2"
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAShapeLayer", "CAGradientLayer", "objc2-core-graphics"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-toml = "0.9"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
 [profile.release]
 lto = true
