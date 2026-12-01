@@ -119,7 +119,8 @@ extern "C" fn callback(event: u32, data: *mut c_void, len: usize, _ctx: *mut c_v
             MEMBERSHIP | if event == 804 { DESTROYED } else { REMOVED },
         ),
         806 | 807 if multi || tracked => (0, GEOMETRY),
-        808 => (FOCUS, ORDER),
+        // Raising the focused window only invalidates its overlay's order.
+        808 => (if tracked { 0 } else { FOCUS }, ORDER),
         811 => (0, ORDER),
         815 | 816 => (if tracked { FOCUS } else { 0 }, MEMBERSHIP),
         1325 => (0, CREATED | MEMBERSHIP),

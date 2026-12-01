@@ -299,19 +299,21 @@ pub fn refresh_stacking(target: &mut Target) -> bool {
     true
 }
 
-pub fn refresh(mut target: Target, spaces: &Spaces) -> Option<Target> {
-    if unsafe { SLSGetWindowBounds(*G_CONNECTION, target.id, &mut target.frame) } != 0
-        || !valid_frame(target.frame)
+pub fn refresh_geometry(target: &mut Target, spaces: &Spaces) -> bool {
+    let mut frame = CGRect::ZERO;
+    if unsafe { SLSGetWindowBounds(*G_CONNECTION, target.id, &mut frame) } != 0
+        || !valid_frame(frame)
     {
-        return None;
+        return false;
     }
+    target.frame = frame;
     target.scale = display_scale(target.frame).unwrap_or(0.);
     if target.sticky
         && let Some(space) = spaces.for_display(target.frame)
     {
         target.space = space;
     }
-    Some(target)
+    true
 }
 
 // macOS 27 private API: (iterator, index) -> retained array of radii.

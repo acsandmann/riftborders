@@ -171,19 +171,12 @@ impl State {
                     inspect.push(id);
                 }
             } else {
-                if flags & ORDER != 0 && self.siblings.contains(&id) {
+                if flags & ORDER != 0 && id != old && self.siblings.contains(&id) {
                     dirty |= FOCUS;
                 }
                 let Some(target) = self.targets.get_mut(&id) else {
                     continue;
                 };
-                if flags & GEOMETRY != 0 {
-                    if let Some(next) = refresh(*target, &self.spaces) {
-                        *target = next;
-                    } else {
-                        failed = true;
-                    }
-                }
                 if flags & ORDER != 0 {
                     failed |= !refresh_stacking(target);
                 }
@@ -282,13 +275,14 @@ impl State {
             return true;
         }
         let focused = self.focused;
-        let style = |id| {
+        let style = |id, owner| {
             self.overrides
                 .get(&id)
-                .filter(|(owner, _)| self.targets.get(&id).is_some_and(|t| t.owner == *owner))
+                .filter(|(expected, _)| owner == *expected)
                 .map_or(self.config.style, |(_, p)| p.resolve(self.config.style))
         };
-        let required = |id| self.targets.contains_key(&id) && style(id).draws(id == focused);
+        let required =
+            |id| self.targets.get(&id).is_some_and(|t| style(id, t.owner).draws(id == focused));
         let structural = old != focused
             || dirty & (RESCAN | FOCUS) != 0
             || events.iter().any(|&(_, flags)| flags & MEMBERSHIP != 0);
@@ -312,22 +306,34 @@ impl State {
         ids.dedup();
         let mut update = border::Update::default();
         let mut ok = true;
-        for id in ids.into_iter().filter(|&id| required(id)) {
-            let target = self.targets[&id];
+        for id in ids {
+            let Some(target) = self.targets.get_mut(&id) else {
+                continue;
+            };
+            let style = style(id, target.owner);
+            if !style.draws(id == focused) {
+                continue;
+            }
+            let flags = events.iter().find(|&&(wid, _)| wid == id).map_or(0, |&(_, flags)| flags);
+            // Focus can arrive before the outgoing window's move notification.
+            if drawable
+                && (flags & (GEOMETRY | MEMBERSHIP) == GEOMETRY || id == old && old != focused)
+            {
+                ok &= refresh_geometry(target, &self.spaces);
+            }
+            let target = *target;
             let desired = (drawable
                 && self.notifications.tracks(id)
                 && target.scale > 0.
                 && !self.overview.covers(target.frame)
                 && !maximized(target.frame, &areas))
-            .then(|| (target, style(id), id == focused));
+            .then_some((target, style, id == focused));
             if desired.is_none() && !self.borders.contains_key(&id) {
                 continue;
             }
             let reorder = dirty & ORDER != 0
                 || old != focused && (id == old || id == focused)
-                || events
-                    .iter()
-                    .any(|&(wid, flags)| wid == id && flags & (ORDER | MEMBERSHIP) != 0);
+                || flags & (ORDER | MEMBERSHIP) != 0;
             if let Err(error) =
                 self.borders.entry(id).or_default().reconcile(desired, reorder, &mut update)
             {

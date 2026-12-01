@@ -3,11 +3,11 @@ mod slices;
 
 use cgs::compositor::{LayerTransaction, WindowTransaction};
 use layers::Layers;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use crate::Result;
 use crate::config::{Paint, Placement, Style};
 use crate::skylight::{self, Target};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
@@ -139,7 +139,16 @@ impl Border {
             target_radius,
         };
         let old = self.applied;
-        if old.is_some_and(|p| p.target == target && p.look == look) && !reorder {
+        if old.is_some_and(|p| p.target == target && p.look == look) {
+            if reorder {
+                // Restore stacking without opening a geometry transaction.
+                let window = &self.layers.as_ref().unwrap().window;
+                if look.below {
+                    window.order_below(Some(target.id))?;
+                } else {
+                    window.order_above(Some(target.id))?;
+                }
+            }
             return Ok(());
         }
 
