@@ -1,21 +1,35 @@
-use super::{ffi::*, Target, displays::{display_for, display_scale, with_displays}, focus::app_allowed, is_own, owned};
-use objc2_core_graphics::*;
 use std::ptr::NonNull;
+
+use objc2_core_graphics::*;
+
+use super::displays::{display_for, display_scale, with_displays};
+use super::ffi::*;
+use super::focus::app_allowed;
+use super::{Target, is_own, owned};
 
 fn memberships(ids: &[u32]) -> Option<CFRetained<CFArray<CFNumber>>> {
     let numbers: Vec<_> = ids.iter().map(|&id| CFNumber::new_i32(id as i32)).collect();
     let array = CFArray::from_retained_objects(&numbers);
-    unsafe { NonNull::new(SLSCopySpacesForWindows(*G_CONNECTION, 7, &*array)).map(|p| CFRetained::from_raw(p)) }
+    unsafe {
+        NonNull::new(SLSCopySpacesForWindows(*G_CONNECTION, 7, &*array))
+            .map(|p| CFRetained::from_raw(p))
+    }
 }
 
 pub fn move_to_space(id: u32, space: u64) -> crate::Result<()> {
     let windows = CFArray::from_retained_objects(&[CFNumber::new_i32(id as i32)]);
-    unsafe { SLSMoveWindowsToManagedSpace(*G_CONNECTION, &*windows, space); }
-    let actual = unsafe { NonNull::new(SLSCopySpacesForWindows(*G_CONNECTION, 7, &*windows))
-        .map(|ptr| CFRetained::from_raw(ptr)) };
+    unsafe {
+        SLSMoveWindowsToManagedSpace(*G_CONNECTION, &*windows, space);
+    }
+    let actual = unsafe {
+        NonNull::new(SLSCopySpacesForWindows(*G_CONNECTION, 7, &*windows))
+            .map(|ptr| CFRetained::from_raw(ptr))
+    };
     if actual.is_some_and(|spaces| spaces.iter().any(|n| n.as_i64() == Some(space as i64))) {
         Ok(())
-    } else { Err("overlay did not reach target Space".into()) }
+    } else {
+        Err("overlay did not reach target Space".into())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -35,11 +49,17 @@ pub fn visible_spaces() -> Option<Spaces> {
     let cid = *G_CONNECTION;
     let mut result = Spaces::default();
     let Some(displays) = NonNull::new(unsafe { SLSCopyManagedDisplaySpaces(cid) }) else {
-        if with_displays(|d| d.len()) != 1 { return None; }
+        if with_displays(|d| d.len()) != 1 {
+            return None;
+        }
         let id = unsafe { CGSGetActiveSpace(cid) };
-        if id == 0 { return None; }
+        if id == 0 {
+            return None;
+        }
         result.visible.push(id);
-        if unsafe { SLSSpaceGetType(cid, id) } == 0 { result.ids.push(id); }
+        if unsafe { SLSSpaceGetType(cid, id) } == 0 {
+            result.ids.push(id);
+        }
         return Some(result);
     };
     let displays = unsafe { CFRetained::from_raw(displays) };
@@ -48,19 +68,40 @@ pub fn visible_spaces() -> Option<Spaces> {
     let name_key = CFString::from_static_str("Display Identifier");
     let mut named = Vec::new();
     for display in displays.iter() {
-        let Some(space) = display.get(&current).and_then(|v| v.downcast::<CFDictionary>().ok()) else { continue; };
+        let Some(space) = display.get(&current).and_then(|v| v.downcast::<CFDictionary>().ok())
+        else {
+            continue;
+        };
         let space = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(space) };
-        let Some(id) = space.get(&id_key).and_then(|v| v.downcast::<CFNumber>().ok()).and_then(|v| v.as_i64()).filter(|&id| id > 0) else { continue; };
+        let Some(id) = space
+            .get(&id_key)
+            .and_then(|v| v.downcast::<CFNumber>().ok())
+            .and_then(|v| v.as_i64())
+            .filter(|&id| id > 0)
+        else {
+            continue;
+        };
         let id = id as u64;
-        if !result.visible.contains(&id) { result.visible.push(id); }
-        if unsafe { SLSSpaceGetType(cid, id) } != 0 { continue; }
-        if !result.ids.contains(&id) { result.ids.push(id); }
-        if let Some(name) = display.get(&name_key).and_then(|v| v.downcast::<CFString>().ok()) { named.push((name, id)); }
+        if !result.visible.contains(&id) {
+            result.visible.push(id);
+        }
+        if unsafe { SLSSpaceGetType(cid, id) } != 0 {
+            continue;
+        }
+        if !result.ids.contains(&id) {
+            result.ids.push(id);
+        }
+        if let Some(name) = display.get(&name_key).and_then(|v| v.downcast::<CFString>().ok()) {
+            named.push((name, id));
+        }
     }
     with_displays(|displays| {
         for &(bounds, _) in displays {
-            let name = NonNull::new(unsafe { CGSCopyBestManagedDisplayForRect(cid, bounds) }).map(|p| unsafe { CFRetained::from_raw(p) });
-            if let Some((_, id)) = named.iter().find(|(n, _)| name.as_ref() == Some(n)) { result.displays.push((bounds, *id)); }
+            let name = NonNull::new(unsafe { CGSCopyBestManagedDisplayForRect(cid, bounds) })
+                .map(|p| unsafe { CFRetained::from_raw(p) });
+            if let Some((_, id)) = named.iter().find(|(n, _)| name.as_ref() == Some(n)) {
+                result.displays.push((bounds, *id));
+            }
         }
     });
     (!result.visible.is_empty()).then_some(result)
@@ -70,7 +111,11 @@ pub(super) fn query_ids(ids: impl IntoIterator<Item = u32>) -> Option<CFRetained
     let ids: Vec<_> = ids.into_iter().map(|id| CFNumber::new_i32(id as i32)).collect();
     let ids = CFArray::from_retained_objects(&ids);
     unsafe {
-        let query = owned(SLSWindowQueryWindows(*G_CONNECTION, (&*ids as *const CFArray<CFNumber>).cast(), 2))?;
+        let query = owned(SLSWindowQueryWindows(
+            *G_CONNECTION,
+            (&*ids as *const CFArray<CFNumber>).cast(),
+            2,
+        ))?;
         let iter = owned(SLSWindowQueryResultCopyWindows(&*query))?;
         (SLSWindowIteratorGetCount(&*iter) >= 0).then_some(iter)
     }
@@ -78,7 +123,8 @@ pub(super) fn query_ids(ids: impl IntoIterator<Item = u32>) -> Option<CFRetained
 
 pub fn owner_of(id: u32) -> Option<i32> {
     let mut owner = 0;
-    (unsafe { SLSGetWindowOwner(*G_CONNECTION, id, &mut owner) } == 0 && owner != 0).then_some(owner)
+    (unsafe { SLSGetWindowOwner(*G_CONNECTION, id, &mut owner) } == 0 && owner != 0)
+        .then_some(owner)
 }
 
 pub fn window_exists(id: u32) -> Option<bool> {
@@ -95,74 +141,150 @@ fn eligible(tags: u64, attributes: u64) -> bool {
 pub(super) fn plausible(iter: &CFType) -> bool {
     unsafe {
         let id = SLSWindowIteratorGetWindowID(iter);
-        id != 0 && !is_own(id) && SLSWindowIteratorGetParentID(iter) == 0
-            && eligible(SLSWindowIteratorGetTags(iter), SLSWindowIteratorGetAttributes(iter))
+        id != 0
+            && !is_own(id)
+            && SLSWindowIteratorGetParentID(iter) == 0
+            && eligible(
+                SLSWindowIteratorGetTags(iter),
+                SLSWindowIteratorGetAttributes(iter),
+            )
     }
 }
 
 fn valid_frame(frame: CGRect) -> bool {
-    [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height].iter().all(|v| v.is_finite())
-        && frame.size.width > 1. && frame.size.height > 1.
+    [
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        && frame.size.width > 1.
+        && frame.size.height > 1.
 }
 
 pub(super) fn candidate(iter: &CFType) -> Option<bool> {
-    if !plausible(iter) { return Some(false); }
+    if !plausible(iter) {
+        return Some(false);
+    }
     unsafe {
         let id = SLSWindowIteratorGetWindowID(iter);
         let frame = SLSWindowIteratorGetBounds(iter);
-        if !valid_frame(frame) || display_scale(frame).is_none() { return Some(false); }
+        if !valid_frame(frame) || display_scale(frame).is_none() {
+            return Some(false);
+        }
         let mut ordered = 0;
-        if SLSWindowIsOrderedIn(*G_CONNECTION, id, &mut ordered) != 0 { return None; }
+        if SLSWindowIsOrderedIn(*G_CONNECTION, id, &mut ordered) != 0 {
+            return None;
+        }
         let mut alpha = 1.;
         let transparent = SLSGetWindowAlpha(*G_CONNECTION, id, &mut alpha) == 0 && alpha <= 0.;
         Some(ordered != 0 && !transparent)
     }
 }
 
-pub(super) fn classify(iter: &CFType, index: isize, spaces: &Spaces, owner: Option<i32>, known: Option<Target>) -> Option<Option<Target>> {
-    if !candidate(iter)? { return Some(None); }
+pub(super) fn classify(
+    iter: &CFType,
+    index: isize,
+    spaces: &Spaces,
+    owner: Option<i32>,
+    known: Option<Target>,
+) -> Option<Option<Target>> {
+    if !candidate(iter)? {
+        return Some(None);
+    }
     classify_real(iter, index, spaces, owner, known)
 }
 
-pub(super) fn classify_real(iter: &CFType, index: isize, spaces: &Spaces, owner: Option<i32>, known: Option<Target>) -> Option<Option<Target>> {
+pub(super) fn classify_real(
+    iter: &CFType,
+    index: isize,
+    spaces: &Spaces,
+    owner: Option<i32>,
+    known: Option<Target>,
+) -> Option<Option<Target>> {
     unsafe {
         let id = SLSWindowIteratorGetWindowID(iter);
         let frame = SLSWindowIteratorGetBounds(iter);
         let owner = owner.or_else(|| owner_of(id))?;
-        if super::own_connection(owner) { return Some(None); }
+        if super::own_connection(owner) {
+            return Some(None);
+        }
         let sticky = SLSWindowIteratorGetTags(iter) & (1 << 11) != 0;
         let memberships = memberships(&[id])?;
-        let candidates = || memberships.iter().filter_map(|n| n.as_i64()).map(|n| n as u64).filter(|s| spaces.ids.contains(s));
+        let candidates = || {
+            memberships
+                .iter()
+                .filter_map(|n| n.as_i64())
+                .map(|n| n as u64)
+                .filter(|s| spaces.ids.contains(s))
+        };
         let preferred = sticky.then(|| spaces.for_display(frame)).flatten();
-        let Some(space) = preferred.filter(|p| candidates().any(|s| s == *p)).or_else(|| candidates().next()) else { return Some(None); };
+        let Some(space) = preferred
+            .filter(|p| candidates().any(|s| s == *p))
+            .or_else(|| candidates().next())
+        else {
+            return Some(None);
+        };
         let scale = display_scale(frame).unwrap_or(0.);
-        let radius = known.filter(|t| t.id == id && t.owner == owner && t.space == space).and_then(|t| t.radius).or_else(|| corner_radius(iter, index));
-        Some(Some(Target { id, owner, frame, sticky, space, scale, radius, level: SLSWindowIteratorGetLevel(iter), sublevel: SLSGetWindowSubLevel(*G_CONNECTION, id) }))
+        let radius = known
+            .filter(|t| t.id == id && t.owner == owner && t.space == space)
+            .and_then(|t| t.radius)
+            .or_else(|| corner_radius(iter, index));
+        Some(Some(Target {
+            id,
+            owner,
+            frame,
+            sticky,
+            space,
+            scale,
+            radius,
+            level: SLSWindowIteratorGetLevel(iter),
+            sublevel: SLSGetWindowSubLevel(*G_CONNECTION, id),
+        }))
     }
 }
 
 pub fn onscreen_windows() -> Option<Vec<u32>> {
     let windows = CGWindowListCreate(CGWindowListOption::OptionOnScreenOnly, 0)?;
-    Some((0..windows.count()).map(|i| unsafe { windows.value_at_index(i) } as usize as u32).filter(|&id| id != 0 && !is_own(id)).collect())
+    Some(
+        (0..windows.count())
+            .map(|i| unsafe { windows.value_at_index(i) } as usize as u32)
+            .filter(|&id| id != 0 && !is_own(id))
+            .collect(),
+    )
 }
 
 // A failed batch never replaces the last successful inventory.
-pub fn visible_windows(config: &crate::Config, spaces: &Spaces, ids: &[u32]) -> Option<Vec<Target>> {
-    if ids.is_empty() || spaces.ids.is_empty() { return Some(Vec::new()); }
+pub fn visible_windows(
+    config: &crate::Config,
+    spaces: &Spaces,
+    ids: &[u32],
+) -> Option<Vec<Target>> {
+    if ids.is_empty() || spaces.ids.is_empty() {
+        return Some(Vec::new());
+    }
     let iter = query_ids(ids.iter().copied())?;
     let mut apps = std::collections::HashMap::new();
     let mut targets = Vec::new();
     unsafe {
         for index in 0..SLSWindowIteratorGetCount(&*iter) {
-            if !SLSWindowIteratorAdvance(&*iter) { return None; }
+            if !SLSWindowIteratorAdvance(&*iter) {
+                return None;
+            }
             let target = match classify(&iter, index as isize, spaces, None, None) {
                 Some(target) => target,
-                None if window_exists(SLSWindowIteratorGetWindowID(&*iter)) == Some(false) => continue,
+                None if window_exists(SLSWindowIteratorGetWindowID(&*iter)) == Some(false) => {
+                    continue;
+                }
                 None => return None,
             };
             if let Some(target) = target
                 && *apps.entry(target.owner).or_insert_with(|| app_allowed(config, target.owner))
-            { targets.push(target); }
+            {
+                targets.push(target);
+            }
         }
     }
     Some(targets)
@@ -170,15 +292,25 @@ pub fn visible_windows(config: &crate::Config, spaces: &Spaces, ids: &[u32]) -> 
 
 pub fn refresh_stacking(target: &mut Target) -> bool {
     let cid = *G_CONNECTION;
-    if unsafe { SLSGetWindowLevel(cid, target.id, &mut target.level) } != 0 { return false; }
+    if unsafe { SLSGetWindowLevel(cid, target.id, &mut target.level) } != 0 {
+        return false;
+    }
     target.sublevel = unsafe { SLSGetWindowSubLevel(cid, target.id) };
     true
 }
 
 pub fn refresh(mut target: Target, spaces: &Spaces) -> Option<Target> {
-    if unsafe { SLSGetWindowBounds(*G_CONNECTION, target.id, &mut target.frame) } != 0 || !valid_frame(target.frame) { return None; }
+    if unsafe { SLSGetWindowBounds(*G_CONNECTION, target.id, &mut target.frame) } != 0
+        || !valid_frame(target.frame)
+    {
+        return None;
+    }
     target.scale = display_scale(target.frame).unwrap_or(0.);
-    if target.sticky && let Some(space) = spaces.for_display(target.frame) { target.space = space; }
+    if target.sticky
+        && let Some(space) = spaces.for_display(target.frame)
+    {
+        target.space = space;
+    }
     Some(target)
 }
 
@@ -186,16 +318,25 @@ pub fn refresh(mut target: Target, spaces: &Spaces) -> Option<Target> {
 fn corner_radius(iter: &CFType, index: isize) -> Option<f64> {
     type Get = unsafe extern "C" fn(*const CFType, isize) -> *mut CFArray<CFType>;
     static GET: std::sync::OnceLock<Option<Get>> = std::sync::OnceLock::new();
-    let get = GET.get_or_init(|| unsafe {
-        let p = libc::dlsym(libc::RTLD_DEFAULT, c"SLSWindowIteratorGetResolvedCornerRadii".as_ptr());
-        (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, Get>(p))
-    }).as_ref()?;
+    let get = GET
+        .get_or_init(|| unsafe {
+            let p = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"SLSWindowIteratorGetResolvedCornerRadii".as_ptr(),
+            );
+            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, Get>(p))
+        })
+        .as_ref()?;
     let values = unsafe { CFRetained::from_raw(NonNull::new(get(iter, index))?) };
-    if !matches!(values.len(), 1 | 4) { return None; }
+    if !matches!(values.len(), 1 | 4) {
+        return None;
+    }
     let mut radius: Option<f64> = None;
     for value in values.iter() {
         let n = value.downcast::<CFNumber>().ok()?.as_f64()?;
-        if !(0. ..=500.).contains(&n) || radius.is_some_and(|r| (r-n).abs() > 0.01) { return None; }
+        if !(0. ..=500.).contains(&n) || radius.is_some_and(|r| (r - n).abs() > 0.01) {
+            return None;
+        }
         radius = Some(n);
     }
     radius
@@ -206,6 +347,8 @@ fn corner_radius(iter: &CFType, index: isize) -> Option<f64> {
 fn document_and_modal_tags() {
     assert!(eligible(1, 2));
     assert!(eligible(MODAL, 2));
-    for tags in [0, 1 << 1, 1 | (1 << 18), 1 | (1 << 39), 1 | (1 << 60)] { assert!(!eligible(tags, 2)); }
+    for tags in [0, 1 << 1, 1 | (1 << 18), 1 | (1 << 39), 1 | (1 << 60)] {
+        assert!(!eligible(tags, 2));
+    }
     assert!(!eligible(1, 0));
 }

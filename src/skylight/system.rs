@@ -1,11 +1,11 @@
-use super::{FOCUS, ORDER, OVERVIEW, RESCAN, request};
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use objc2_app_kit::{NSColor, NSColorSpace};
 use objc2_core_foundation::*;
-use std::{
-    cell::Cell,
-    ffi::c_void,
-    sync::atomic::{AtomicBool, Ordering},
-};
+
+use super::{FOCUS, ORDER, OVERVIEW, RESCAN, request};
 
 const LOCK: &str = "com.apple.screenIsLocked";
 const UNLOCK: &str = "com.apple.screenIsUnlocked";
@@ -19,7 +19,9 @@ thread_local! {
 
 pub fn invalidate_appearance() { COLORS.set(None); }
 pub fn colors() -> (u32, bool) {
-    if let Some(colors) = COLORS.get() { return colors; }
+    if let Some(colors) = COLORS.get() {
+        return colors;
+    }
     let key = CFString::from_static_str("AppleInterfaceStyle");
     let dark = unsafe {
         CFPreferencesSynchronize(
@@ -36,10 +38,16 @@ pub fn colors() -> (u32, bool) {
     }
     .and_then(|value| value.downcast::<CFString>().ok())
     .is_some_and(|value| *value == *CFString::from_static_str("Dark"));
-    let accent = NSColor::controlAccentColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+    let accent = NSColor::controlAccentColor()
+        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
         .map_or(0xff007aff, |c| {
             let byte = |x: f64| (x.clamp(0., 1.) * 255.).round() as u8;
-            u32::from_be_bytes([255, byte(c.redComponent()), byte(c.greenComponent()), byte(c.blueComponent())])
+            u32::from_be_bytes([
+                255,
+                byte(c.redComponent()),
+                byte(c.greenComponent()),
+                byte(c.blueComponent()),
+            ])
         });
     COLORS.set(Some((accent, dark)));
     (accent, dark)
@@ -69,12 +77,7 @@ impl SystemNotifications {
     }
 }
 impl Drop for SystemNotifications {
-    fn drop(&mut self) {
-        unsafe {
-            self.0
-                .remove_every_observer((&OBSERVER as *const u8).cast())
-        };
-    }
+    fn drop(&mut self) { unsafe { self.0.remove_every_observer((&OBSERVER as *const u8).cast()) }; }
 }
 
 unsafe extern "C-unwind" fn changed(

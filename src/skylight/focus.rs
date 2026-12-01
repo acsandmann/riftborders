@@ -1,9 +1,8 @@
-use super::ffi::*;
-use super::{
-    TRACE, Target, owned,
-    windows::{Spaces, candidate, classify, classify_real, owner_of, plausible, query_ids},
-};
 use std::sync::atomic::Ordering;
+
+use super::ffi::*;
+use super::windows::{Spaces, candidate, classify, classify_real, owner_of, plausible, query_ids};
+use super::{TRACE, Target, owned};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -15,9 +14,7 @@ unsafe extern "C" {
     fn _AXUIElementGetWindow(window: &CFType, id: *mut u32) -> i32;
 }
 
-pub fn ax_trusted() -> bool {
-    unsafe { AXIsProcessTrusted() }
-}
+pub fn ax_trusted() -> bool { unsafe { AXIsProcessTrusted() } }
 
 fn ax_window(owner: i32) -> Option<u32> {
     unsafe {
@@ -59,8 +56,11 @@ pub(super) fn app_allowed(config: &crate::Config, owner: i32) -> bool {
     let mut bytes = [0u8; 256];
     let len = unsafe { libc::proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
     let process = (len > 0).then(|| String::from_utf8_lossy(&bytes[..len as usize]).into_owned());
-    let matches = |list: &[String]| [&name, &process, &bundle].into_iter().flatten().any(|n| list.contains(n));
-    !bundle.as_ref().is_some_and(|id| config.exclude_apps.contains(id)) && !matches(&config.blacklist)
+    let matches = |list: &[String]| {
+        [&name, &process, &bundle].into_iter().flatten().any(|n| list.contains(n))
+    };
+    !bundle.as_ref().is_some_and(|id| config.exclude_apps.contains(id))
+        && !matches(&config.blacklist)
         && (config.whitelist.is_empty() || matches(&config.whitelist))
 }
 
@@ -95,11 +95,8 @@ pub fn focused(
             return Some(Focus::default());
         }
         let ax = config.ax_focus.then(|| ax_window(owner)).flatten().filter(|&id| id != 0);
-        let spaces: Vec<_> = visible_spaces
-            .visible
-            .iter()
-            .map(|&id| CFNumber::new_i64(id as i64))
-            .collect();
+        let spaces: Vec<_> =
+            visible_spaces.visible.iter().map(|&id| CFNumber::new_i64(id as i64)).collect();
         let spaces = CFArray::from_retained_objects(&spaces);
         let owner_value = CFNumber::new_i32(owner);
         let options = CFNumber::new_i32(2);
@@ -133,33 +130,74 @@ pub fn focused(
         let mut accessible = None;
         let allowed = app_allowed(config, owner);
         for index in 0..count {
-            if !SLSWindowIteratorAdvance(&*iter) { return None; }
+            if !SLSWindowIteratorAdvance(&*iter) {
+                return None;
+            }
             let id = SLSWindowIteratorGetWindowID(&*iter);
-            if id == 0 { continue; }
-            if plausible(&iter) { windows.push(id); }
+            if id == 0 {
+                continue;
+            }
+            if plausible(&iter) {
+                windows.push(id);
+            }
             let is_ax = ax == Some(id);
-            if !is_ax && (native.is_some() || accessible.is_some()) { continue; }
+            if !is_ax && (native.is_some() || accessible.is_some()) {
+                continue;
+            }
             let real = candidate(&iter);
             if TRACE.load(Ordering::Relaxed) {
-                eprintln!("focus wid={id} tags={:#x} attrs={:#x} level={} candidate={real:?}", SLSWindowIteratorGetTags(&*iter), SLSWindowIteratorGetAttributes(&*iter), SLSWindowIteratorGetLevel(&*iter));
+                eprintln!(
+                    "focus wid={id} tags={:#x} attrs={:#x} level={} candidate={real:?}",
+                    SLSWindowIteratorGetTags(&*iter),
+                    SLSWindowIteratorGetAttributes(&*iter),
+                    SLSWindowIteratorGetLevel(&*iter)
+                );
             }
             // A valid AX identity is authoritative even if it is ineligible.
-            if !is_ax && real == Some(false) { continue; }
-            let target = if !allowed || real == Some(false) { Some(None) }
-                else if real.is_none() { None }
-                else { classify_real(&iter, index as isize, visible_spaces, Some(owner), previous) };
-            if is_ax { accessible = Some((id, target)); }
-            else { native = Some((id, target)); }
+            if !is_ax && real == Some(false) {
+                continue;
+            }
+            let target = if !allowed || real == Some(false) {
+                Some(None)
+            } else if real.is_none() {
+                None
+            } else {
+                classify_real(&iter, index as isize, visible_spaces, Some(owner), previous)
+            };
+            if is_ax {
+                accessible = Some((id, target));
+            } else {
+                native = Some((id, target));
+            }
         }
-        if let Some(id) = ax.filter(|_| accessible.is_none()) && owner_of(id) == Some(owner) {
-            if let Some(iter) = query_ids([id]) && SLSWindowIteratorAdvance(&*iter) && SLSWindowIteratorGetWindowID(&*iter) == id {
-                accessible = Some((id, if allowed { classify(&iter, 0, visible_spaces, Some(owner), previous) } else { Some(None) }));
+        if let Some(id) = ax.filter(|_| accessible.is_none())
+            && owner_of(id) == Some(owner)
+        {
+            if let Some(iter) = query_ids([id])
+                && SLSWindowIteratorAdvance(&*iter)
+                && SLSWindowIteratorGetWindowID(&*iter) == id
+            {
+                accessible = Some((
+                    id,
+                    if allowed {
+                        classify(&iter, 0, visible_spaces, Some(owner), previous)
+                    } else {
+                        Some(None)
+                    },
+                ));
             }
         }
         let (id, target) = accessible.or(native).unwrap_or((0, Some(None)));
-        if id != 0 { windows.push(id); }
+        if id != 0 {
+            windows.push(id);
+        }
         windows.sort_unstable();
         windows.dedup();
-        Some(Focus { id, owner, target: target?, windows })
+        Some(Focus {
+            id,
+            owner,
+            target: target?,
+            windows,
+        })
     }
 }

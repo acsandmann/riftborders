@@ -1,10 +1,11 @@
 // Private ABI declarations verified against Rift and the SkyLight exports.
 // Query objects are Core Foundation objects and are released on every path.
+pub(super) use std::ffi::c_void;
+
 pub(super) use cgs::compositor::G_CONNECTION;
 pub(super) use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
 };
-pub(super) use std::ffi::c_void;
 
 type Callback = extern "C" fn(u32, *mut c_void, usize, *mut c_void, i32);
 type GlobalCallback = extern "C" fn(u32, *mut c_void, usize, *mut c_void);

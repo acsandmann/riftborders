@@ -1,14 +1,14 @@
 mod paint;
 
-use crate::Result;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
 pub use paint::Paint;
 use serde::Deserialize;
-use std::{
-    fs::OpenOptions,
-    io::Read,
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-};
+
+use crate::Result;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -53,10 +53,14 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             style: Style {
-                active: Some(Paint::Solid(0xff39a7ff)), inactive: Some(Paint::default()),
-                width: Some(3.), corner_radius: Some(CornerRadius::Mode(RadiusMode::Auto)),
-                placement: Some(Placement::Center), order: Some(Order::Above),
-                background: Some(Solid(0)), hidpi: Some(true),
+                active: Some(Paint::Solid(0xff39a7ff)),
+                inactive: Some(Paint::default()),
+                width: Some(3.),
+                corner_radius: Some(CornerRadius::Mode(RadiusMode::Auto)),
+                placement: Some(Placement::Center),
+                order: Some(Order::Above),
+                background: Some(Solid(0)),
+                hidpi: Some(true),
             },
             exclude_apps: Vec::new(),
             enabled: true,
@@ -101,15 +105,26 @@ impl Style {
     }
 
     pub fn width(self) -> f64 { self.width.unwrap_or(3.) }
+
     pub fn radius(self) -> Option<f64> { self.corner_radius.and_then(|r| r.fixed()) }
+
     pub fn placement(self) -> Placement { self.placement.unwrap_or(Placement::Center) }
+
     pub fn hidpi(self) -> bool { self.hidpi.unwrap_or(true) }
+
     pub fn below(self) -> bool { self.order == Some(Order::Below) }
+
     pub fn background(self) -> u32 { self.background.map_or(0, |c| c.0) }
+
     pub fn paint(self, focused: bool) -> Paint {
-        (if focused { self.active.unwrap_or(Paint::Solid(0xff39a7ff)) }
-        else { self.inactive.unwrap_or_default() }).resolved()
+        (if focused {
+            self.active.unwrap_or(Paint::Solid(0xff39a7ff))
+        } else {
+            self.inactive.unwrap_or_default()
+        })
+        .resolved()
     }
+
     pub fn draws(self, focused: bool) -> bool {
         self.paint(focused).visible() || (self.below() && self.background() >> 24 != 0)
     }
@@ -174,13 +189,25 @@ impl Config {
                     _ => return Err("expected round, square or uniform".into()),
                 }),
                 "width" => (key, Value::Float(value.parse()?)),
-                "ax_focus" | "enabled" | "suppress_maximized" | "hidpi" => (key, Value::Boolean(match value {
-                    "on" | "true" => true,
-                    "off" | "false" => false,
-                    _ => return Err("expected on or off".into()),
-                })),
-                "exclude_apps" | "blacklist" | "whitelist" => (key, Value::Array(value.split(',').map(str::trim)
-                    .filter(|s| !s.is_empty()).map(|s| Value::String(s.into())).collect())),
+                "ax_focus" | "enabled" | "suppress_maximized" | "hidpi" => (
+                    key,
+                    Value::Boolean(match value {
+                        "on" | "true" => true,
+                        "off" | "false" => false,
+                        _ => return Err("expected on or off".into()),
+                    }),
+                ),
+                "exclude_apps" | "blacklist" | "whitelist" => (
+                    key,
+                    Value::Array(
+                        value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| Value::String(s.into()))
+                            .collect(),
+                    ),
+                ),
                 // Unknown keys are rejected by the shared TOML decoder.
                 _ => (key, Value::String(value.into())),
             };
@@ -190,7 +217,10 @@ impl Config {
     }
 
     fn update(&mut self, mut table: toml::Table, window: Option<u32>) -> Result<Update> {
-        fn take<T: serde::de::DeserializeOwned>(table: &mut toml::Table, key: &str) -> Result<Option<T>> {
+        fn take<T: serde::de::DeserializeOwned>(
+            table: &mut toml::Table,
+            key: &str,
+        ) -> Result<Option<T>> {
             Ok(table.remove(key).map(|value| value.try_into()).transpose()?)
         }
         let enabled = take(&mut table, "enabled")?;
@@ -201,11 +231,19 @@ impl Config {
         let whitelist = take(&mut table, "whitelist")?;
         let style: Style = toml::Value::Table(table).try_into()?;
         let resolved = style.resolve(self.style);
-        if !(0.1..=100.).contains(&resolved.width()) || resolved.radius().is_some_and(|r| !(0. ..=500.).contains(&r)) {
+        if !(0.1..=100.).contains(&resolved.width())
+            || resolved.radius().is_some_and(|r| !(0. ..=500.).contains(&r))
+        {
             return Err("width must be 0.1–100 and corner_radius 0–500 or auto".into());
         }
         if window.is_some() {
-            if enabled.is_some() || ax_focus.is_some() || suppress_maximized.is_some() || exclude_apps.is_some() || blacklist.is_some() || whitelist.is_some() {
+            if enabled.is_some()
+                || ax_focus.is_some()
+                || suppress_maximized.is_some()
+                || exclude_apps.is_some()
+                || blacklist.is_some()
+                || whitelist.is_some()
+            {
                 return Err("apply-to only accepts style options".into());
             }
         } else {
@@ -213,28 +251,46 @@ impl Config {
             self.enabled = enabled.unwrap_or(self.enabled);
             self.ax_focus = ax_focus.unwrap_or(self.ax_focus);
             self.suppress_maximized = suppress_maximized.unwrap_or(self.suppress_maximized);
-            if let Some(apps) = exclude_apps { self.exclude_apps = apps; }
-            if let Some(apps) = blacklist { self.blacklist = apps; }
-            if let Some(apps) = whitelist { self.whitelist = apps; }
+            if let Some(apps) = exclude_apps {
+                self.exclude_apps = apps;
+            }
+            if let Some(apps) = blacklist {
+                self.blacklist = apps;
+            }
+            if let Some(apps) = whitelist {
+                self.whitelist = apps;
+            }
         }
         Ok(Update { window, style })
     }
 
     pub fn path(home: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
-        if let Some(path) = explicit { return Ok(std::path::absolute(path)?); }
-        Ok(std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
-            .filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".config"))
+        if let Some(path) = explicit {
+            return Ok(std::path::absolute(path)?);
+        }
+        Ok(std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
             .join("riftborders/config.toml"))
     }
 
     pub fn read(path: &Path, explicit: bool, args: &[String], legacy: bool) -> Result<Self> {
-        let mut config = if legacy { Self::janky() } else { Self::default() };
+        let mut config = if legacy {
+            Self::janky()
+        } else {
+            Self::default()
+        };
         match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
             Ok(file) => {
-                if !file.metadata()?.is_file() { return Err("configuration must be a regular file".into()); }
+                if !file.metadata()?.is_file() {
+                    return Err("configuration must be a regular file".into());
+                }
                 let mut text = String::new();
                 file.take(65537).read_to_string(&mut text)?;
-                if text.len() > 65536 { return Err("configuration exceeds 64 KiB".into()); }
+                if text.len() > 65536 {
+                    return Err("configuration exceeds 64 KiB".into());
+                }
                 config.update(toml::from_str(&text)?, None)?;
             }
             Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => {}

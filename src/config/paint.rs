@@ -17,9 +17,7 @@ pub enum Paint {
 }
 
 impl Default for Paint {
-    fn default() -> Self {
-        Self::Solid(0)
-    }
+    fn default() -> Self { Self::Solid(0) }
 }
 
 impl Paint {
@@ -35,18 +33,31 @@ impl Paint {
     pub fn resolved(self) -> Self {
         match self {
             Self::Accent => Self::Solid(crate::skylight::system::colors().0),
-            Self::Appearance { light, dark } => Self::Solid(if crate::skylight::system::colors().1 { dark } else { light }),
+            Self::Appearance { light, dark } => {
+                Self::Solid(if crate::skylight::system::colors().1 {
+                    dark
+                } else {
+                    light
+                })
+            }
             paint => paint,
         }
     }
 
     pub(super) fn parse(value: &str) -> Result<Self> {
         let args = |prefix: &str| value.strip_prefix(prefix).and_then(|s| s.strip_suffix(')'));
-        if value == "accent" { return Ok(Self::Accent); }
-        if let Some(color) = args("glow(") { return Ok(Self::Glow(argb(color)?)); }
+        if value == "accent" {
+            return Ok(Self::Accent);
+        }
+        if let Some(color) = args("glow(") {
+            return Ok(Self::Glow(argb(color)?));
+        }
         if let Some(colors) = args("appearance(") {
             let (light, dark) = colors.split_once(',').ok_or("appearance requires two colors")?;
-            return Ok(Self::Appearance { light: argb(light.trim())?, dark: argb(dark.trim())? });
+            return Ok(Self::Appearance {
+                light: argb(light.trim())?,
+                dark: argb(dark.trim())?,
+            });
         }
         if let Some(stops) = args("gradient(") {
             let mut left = None;
@@ -61,9 +72,13 @@ impl Paint {
                     "top_right" => (&mut right, false),
                     _ => return Err("invalid gradient corner".into()),
                 };
-                if slot.replace((color, descending)).is_some() { return Err("duplicate gradient side".into()); }
+                if slot.replace((color, descending)).is_some() {
+                    return Err("duplicate gradient side".into());
+                }
             }
-            if let (Some((left, descending)), Some((right, other))) = (left, right) && descending == other {
+            if let (Some((left, descending)), Some((right, other))) = (left, right)
+                && descending == other
+            {
                 return Ok(Self::Gradient { left, right, descending });
             }
             return Err("gradient needs opposite corners".into());

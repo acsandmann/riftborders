@@ -1,13 +1,18 @@
-use super::{Look, Target, rect, slices::{Key, ring_path}};
-use crate::{Result, config::Paint, skylight::OwnWindow};
 use cgs::compositor::LayerWindow;
-use objc2::{rc::Retained, runtime::AnyObject};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor};
+use objc2_core_graphics::CGColor;
 use objc2_foundation::NSArray;
 use objc2_quartz_core::{
     CAGradientLayer, CALayer, CAShapeLayer, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
 };
+
+use super::slices::{Key, ring_path};
+use super::{Look, Target, rect};
+use crate::Result;
+use crate::config::Paint;
+use crate::skylight::OwnWindow;
 
 pub(super) fn cg_color(argb: u32) -> CFRetained<CGColor> {
     let channel = |shift: u32| ((argb >> shift) & 255) as f64 / 255.;
@@ -64,12 +69,7 @@ impl Layers {
         } else if let Some(fill) = self.fill.take() {
             fill.removeFromSuperlayer();
         }
-        if let Paint::Gradient {
-            left,
-            right,
-            descending,
-        } = paint
-        {
+        if let Paint::Gradient { left, right, descending } = paint {
             let gradient = self.gradient.get_or_insert_with(|| {
                 let gradient = CAGradientLayer::new();
                 self.ring.removeFromSuperlayer();
@@ -111,15 +111,24 @@ impl Layers {
             Paint::Glow(color) => (color, 24.),
             _ => unreachable!("paint must be resolved"),
         };
-        let ring = rect(ring.origin.x-pad, ring.origin.y-pad, ring.size.width+2.*pad, ring.size.height+2.*pad);
+        let ring = rect(
+            ring.origin.x - pad,
+            ring.origin.y - pad,
+            ring.size.width + 2. * pad,
+            ring.size.height + 2. * pad,
+        );
         self.ring.setFrame(ring);
         let key = Key::new(ring.size, look.width, look.radius, target.scale, color, pad);
         if self.texture != key {
             self.texture = key.filter(|key| key.install(&self.ring));
-            if self.texture.is_none() { unsafe { self.ring.setContents(None) }; }
+            if self.texture.is_none() {
+                unsafe { self.ring.setContents(None) };
+            }
         }
         if self.texture.is_some() {
-            if let Some(layer) = self.vector.take() { layer.removeFromSuperlayer(); }
+            if let Some(layer) = self.vector.take() {
+                layer.removeFromSuperlayer();
+            }
         } else {
             // Rare oversized corner/texture: same contour, directly in a shape layer.
             let vector = self.vector.get_or_insert_with(|| {

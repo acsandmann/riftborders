@@ -1,13 +1,13 @@
 // A real AppKit main loop is required here; the daemon remains AppKit-free.
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_core_foundation::*;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use std::{
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
 struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -37,6 +37,7 @@ impl Fixture {
             self.app.postEvent_atStart(&event,true);
         }
     }
+
     fn tick(&mut self) {
         if Instant::now() < self.deadline && !self.waiting {
             return;

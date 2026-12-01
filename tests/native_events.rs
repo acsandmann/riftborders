@@ -1,10 +1,8 @@
 // Full-process regression: the daemon must drain SkyLight's event port.
 // Run only on an unlocked desktop; briefly orders a small transparent window.
-use std::{
-    fs::File,
-    process::{Child, Command, Stdio},
-    time::Duration,
-};
+use std::fs::File;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -35,9 +33,7 @@ fn daemon_receives_native_window_notifications() {
         daemon.0.try_wait().unwrap().is_none(),
         "daemon exited at startup"
     );
-    let duplicate = Command::new(env!("CARGO_BIN_EXE_riftborders"))
-        .output()
-        .unwrap();
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_riftborders")).output().unwrap();
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("another RiftBorders instance"));
     {
@@ -69,11 +65,12 @@ fn daemon_receives_native_window_notifications() {
 #[test]
 #[ignore = "opens Mission Control; requires an unlocked, idle macOS 27 desktop"]
 fn mission_control_hides_and_restores_persistent_overlay() {
+    use std::time::Instant;
+
     use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
     use objc2_core_graphics::{
         CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowNumber, kCGWindowOwnerPID,
     };
-    use std::time::Instant;
     #[link(name = "SkyLight", kind = "framework")]
     unsafe extern "C" {
         fn SLSWindowIsOrderedIn(cid: i32, wid: u32, ordered: *mut u8) -> i32;
@@ -87,21 +84,11 @@ fn mission_control_hides_and_restores_persistent_overlay() {
         let mut ids: Vec<_> = list
             .iter()
             .filter_map(|dict| unsafe {
-                if dict
-                    .get(kCGWindowOwnerPID)?
-                    .downcast::<CFNumber>()
-                    .ok()?
-                    .as_i64()?
-                    != pid as i64
+                if dict.get(kCGWindowOwnerPID)?.downcast::<CFNumber>().ok()?.as_i64()? != pid as i64
                 {
                     return None;
                 }
-                Some(
-                    dict.get(kCGWindowNumber)?
-                        .downcast::<CFNumber>()
-                        .ok()?
-                        .as_i64()? as u32,
-                )
+                Some(dict.get(kCGWindowNumber)?.downcast::<CFNumber>().ok()?.as_i64()? as u32)
             })
             .collect();
         ids.sort_unstable();
@@ -126,13 +113,7 @@ fn mission_control_hides_and_restores_persistent_overlay() {
         }
     }
     fn toggle() {
-        assert!(
-            Command::new("open")
-                .args(["-a", "Mission Control"])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(Command::new("open").args(["-a", "Mission Control"]).status().unwrap().success());
     }
     struct Overview(bool);
     impl Drop for Overview {
@@ -142,10 +123,8 @@ fn mission_control_hides_and_restores_persistent_overlay() {
             }
         }
     }
-    let path = std::env::temp_dir().join(format!(
-        "riftborders-mission-test-{}.log",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("riftborders-mission-test-{}.log", std::process::id()));
     let daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_riftborders"))
             .args(["style=square", "ax_focus=off", "order=above"])

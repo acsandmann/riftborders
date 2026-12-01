@@ -6,14 +6,14 @@ mod mission_control;
 pub mod system;
 mod windows;
 
+use std::ptr::NonNull;
+
 pub use displays::{invalidate_displays, maximized, work_areas};
 pub use events::*;
 pub use focus::{ax_trusted, focused};
 pub use mission_control::MissionControl;
-pub use windows::*;
-
 use objc2_core_foundation::{CFRetained, CFType, CGRect};
-use std::ptr::NonNull;
+pub use windows::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
@@ -30,7 +30,8 @@ pub struct Target {
 unsafe fn owned(p: *mut CFType) -> Option<CFRetained<CFType>> {
     NonNull::new(p).map(|p| unsafe { CFRetained::from_raw(p) })
 }
-use std::{collections::HashSet, sync::{LazyLock, Mutex}};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 static OVERLAYS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Mutex::default);
 
 // Late destroy notifications are harmless: only real tracked targets can be retired.
@@ -40,7 +41,9 @@ pub fn overlay_event(id: u32, flags: u32) -> bool {
 }
 
 pub(super) fn own_connection(owner: i32) -> bool {
-    if owner == *ffi::G_CONNECTION { return true; }
+    if owner == *ffi::G_CONNECTION {
+        return true;
+    }
     let mut pid = 0;
     unsafe { ffi::SLSConnectionGetPID(owner, &mut pid) == 0 && pid == libc::getpid() }
 }

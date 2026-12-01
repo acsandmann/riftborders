@@ -1,15 +1,13 @@
 mod subscriptions;
-use super::ffi::G_CONNECTION;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::is_own;
 use objc2_core_foundation::{CFRunLoop, CFRunLoopSource};
 use objc2_core_graphics::CGDisplayChangeSummaryFlags;
-use std::{
-    ffi::c_void,
-    sync::atomic::{AtomicU32, Ordering},
-};
-
 pub use subscriptions::{EventPort, Notifications};
+
+use super::ffi::G_CONNECTION;
+use super::is_own;
 
 pub const GEOMETRY: u32 = 1;
 pub const FOCUS: u32 = 2;
@@ -49,13 +47,11 @@ fn enqueue(bits: u32, window: Option<(u32, u32)>) {
     let wake = pending.dirty == 0 && pending.windows.is_empty();
     pending.dirty |= bits;
     if let Some((id, flags)) = window.filter(|&(id, flags)| id != 0 && flags != 0) {
-        if let Some(slot) = pending
-            .windows
-            .iter_mut()
-            .find(|slot| slot.0 == id)
-        {
+        if let Some(slot) = pending.windows.iter_mut().find(|slot| slot.0 == id) {
             // Preserve the final lifecycle event instead of losing its order in a bitwise OR.
-            if flags & (DESTROYED | REMOVED) != 0 { slot.1 &= !CREATED; }
+            if flags & (DESTROYED | REMOVED) != 0 {
+                slot.1 &= !CREATED;
+            }
             slot.1 |= flags;
         } else if pending.windows.len() < 1024 {
             pending.windows.push((id, flags));
@@ -71,15 +67,14 @@ fn enqueue(bits: u32, window: Option<(u32, u32)>) {
     }
 }
 
-pub fn request(bits: u32) {
-    enqueue(bits, None);
-}
+pub fn request(bits: u32) { enqueue(bits, None); }
 
 // Global 1325/1326 observe WindowManager backdrops; connection-local
 // subscriptions miss them. 1508/1401 report application focus and active Space.
 // Local WM events 1334/1335 alone miss ordinary application focus changes.
 const EVENTS: &[u32] = &[
-    102, 103, 723, 804, 806, 807, 808, 811, 815, 816, 1322, 1325, 1326, 1329, 1334, 1335, 1401, 1508,
+    102, 103, 723, 804, 806, 807, 808, 811, 815, 816, 1322, 1325, 1326, 1329, 1334, 1335, 1401,
+    1508,
 ];
 fn event_window(event: u32, bytes: &[u8]) -> Option<u32> {
     let offset = match event {
@@ -110,9 +105,19 @@ extern "C" fn callback(event: u32, data: *mut c_void, len: usize, _ctx: *mut c_v
     let (bits, flags) = match event {
         102 | 103 => {
             SLEEPING.store(event == 102, Ordering::Release);
-            (if event == 102 { FOCUS } else { FOCUS | ORDER | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN }, 0)
+            (
+                if event == 102 {
+                    FOCUS
+                } else {
+                    FOCUS | ORDER | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN
+                },
+                0,
+            )
         }
-        804 | 1326 => (if tracked { FOCUS } else { 0 }, MEMBERSHIP | if event == 804 { DESTROYED } else { REMOVED }),
+        804 | 1326 => (
+            if tracked { FOCUS } else { 0 },
+            MEMBERSHIP | if event == 804 { DESTROYED } else { REMOVED },
+        ),
         806 | 807 if multi || tracked => (0, GEOMETRY),
         808 => (FOCUS, ORDER),
         811 => (0, ORDER),
@@ -147,9 +152,7 @@ pub fn install_wake(source: &CFRunLoopSource, runloop: &CFRunLoop) {
     ));
 }
 
-pub fn clear_wake() {
-    PENDING.lock().unwrap().wake = None;
-}
+pub fn clear_wake() { PENDING.lock().unwrap().wake = None; }
 
 #[cfg(test)]
 mod tests {

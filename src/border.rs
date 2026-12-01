@@ -1,14 +1,13 @@
 mod layers;
 mod slices;
 
+use cgs::compositor::{LayerTransaction, LayerWindow, WindowTransaction};
+use layers::Layers;
+
 use crate::Result;
 use crate::config::{Paint, Placement, Style};
 use crate::skylight::{self, Target};
-use cgs::compositor::{LayerTransaction, LayerWindow, WindowTransaction};
-use layers::Layers;
-pub fn supported() -> bool {
-    LayerWindow::supported()
-}
+pub fn supported() -> bool { LayerWindow::supported() }
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
@@ -102,8 +101,17 @@ impl Border {
         Ok(())
     }
 
-    fn show(&mut self, mut target: Target, style: Style, focused: bool, reorder: bool, update: &mut Update) -> Result<()> {
-        if !style.hidpi() { target.scale = 1.; }
+    fn show(
+        &mut self,
+        mut target: Target,
+        style: Style,
+        focused: bool,
+        reorder: bool,
+        update: &mut Update,
+    ) -> Result<()> {
+        if !style.hidpi() {
+            target.scale = 1.;
+        }
         let paint = style.paint(focused);
         let width = (style.width() * target.scale).round().max(1.) / target.scale;
         let expansion = match (style.below(), style.placement()) {
@@ -112,8 +120,12 @@ impl Border {
             (_, Placement::Inside) => 0.,
         };
         let t = target.frame;
-        let outline = rect(t.origin.x - expansion, t.origin.y - expansion,
-            t.size.width + 2. * expansion, t.size.height + 2. * expansion);
+        let outline = rect(
+            t.origin.x - expansion,
+            t.origin.y - expansion,
+            t.size.width + 2. * expansion,
+            t.size.height + 2. * expansion,
+        );
         let half = t.size.width.min(t.size.height) / 2.;
         let target_radius = style.radius().or(target.radius).unwrap_or(10.).min(half);
         // Continuous-corner approximation shared by cached and vector paths.
@@ -132,16 +144,27 @@ impl Border {
             return Ok(());
         }
 
-        let glow = if matches!(paint, Paint::Glow(_)) { 24. } else { 0. };
+        let glow = if matches!(paint, Paint::Glow(_)) {
+            24.
+        } else {
+            0.
+        };
         let frame = exterior(outline, glow, target.scale);
         let size_changed = old.is_none_or(|p| p.frame.size != frame.size);
         let scale_changed = old.is_none_or(|p| p.target.scale != target.scale);
-        let space_changed = old.is_none_or(|p| (p.target.space, p.target.sticky) != (target.space, target.sticky));
-        let appearance = old.is_none_or(|p| (p.look.paint, p.look.background) != (paint, look.background));
-        let ring = rect(outline.origin.x - frame.origin.x,
+        let space_changed =
+            old.is_none_or(|p| (p.target.space, p.target.sticky) != (target.space, target.sticky));
+        let appearance =
+            old.is_none_or(|p| (p.look.paint, p.look.background) != (paint, look.background));
+        let ring = rect(
+            outline.origin.x - frame.origin.x,
             frame.origin.y + frame.size.height - outline.origin.y - outline.size.height,
-            outline.size.width, outline.size.height);
-        let layer_changes = size_changed || scale_changed || space_changed
+            outline.size.width,
+            outline.size.height,
+        );
+        let layer_changes = size_changed
+            || scale_changed
+            || space_changed
             || old.is_none_or(|p| p.look != look || p.ring != ring);
         if layer_changes {
             update.layers();
@@ -167,7 +190,8 @@ impl Border {
             }
         }
         let stack_key = |t: Target, below| (t.id, t.owner, t.level, t.sublevel, below);
-        let stack_changed = old.is_none_or(|p| stack_key(p.target, p.look.below) != stack_key(target, look.below));
+        let stack_changed =
+            old.is_none_or(|p| stack_key(p.target, p.look.below) != stack_key(target, look.below));
         if stack_changed {
             window.set_level(target.level)?;
             window.set_sublevel(target.sublevel)?;
