@@ -30,10 +30,11 @@ dependencies = [
 [[package]]
 name = "cgs"
 version = "0.5.2"
-source = "git+https://github.com/acsandmann/cgs?rev=bd7cdbc171904e7d6057cac074afbd72ce5c1bf9#bd7cdbc171904e7d6057cac074afbd72ce5c1bf9"
+source = "git+https://github.com/acsandmann/cgs?rev=d9f758fe13d542f893d94ead882591df54a8a567#d9f758fe13d542f893d94ead882591df54a8a567"
 dependencies = [
  "block2",
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

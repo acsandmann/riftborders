@@ -52,6 +52,7 @@ unsafe extern "C" {
     pub(in crate::skylight) fn SLSWindowIteratorGetAttributes(iter: *const CFType) -> u64;
     pub(in crate::skylight) fn SLSWindowIteratorGetLevel(iter: *const CFType) -> i32;
     pub(in crate::skylight) fn SLSWindowIteratorGetBounds(iter: *const CFType) -> CGRect;
+    pub(in crate::skylight) fn SLSGetWindowAlpha(cid: i32, wid: u32, alpha: *mut f32) -> i32;
     pub(in crate::skylight) fn SLSWindowIsOrderedIn(cid: i32, wid: u32, ordered: *mut u8) -> i32;
     pub(in crate::skylight) fn SLSCopySpacesForWindows(
         cid: i32,

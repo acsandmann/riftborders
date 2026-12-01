@@ -1,8 +1,9 @@
-use super::{Look, Target, native::LayerWindow, rect, slices::Key};
-use crate::{Result, config::Paint};
+use super::{Look, Target, rect, slices::{Key, ring_path}};
+use crate::{Result, config::Paint, skylight::OwnWindow};
+use cgs::compositor::LayerWindow;
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGMutablePath};
+use objc2_core_graphics::{CGColor};
 use objc2_foundation::NSArray;
 use objc2_quartz_core::{
     CAGradientLayer, CALayer, CAShapeLayer, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
@@ -15,12 +16,13 @@ pub(super) fn cg_color(argb: u32) -> CFRetained<CGColor> {
 
 pub(super) struct Layers {
     pub(super) native: LayerWindow,
+    _owned: OwnWindow,
     pub(super) root: Retained<CALayer>,
     ring: Retained<CALayer>,
     gradient: Option<Retained<CAGradientLayer>>,
     fill: Option<Retained<CALayer>>,
     texture: Option<Key>,
-    halo_mask: Option<Retained<CAShapeLayer>>,
+    vector: Option<Retained<CAShapeLayer>>,
 }
 
 impl Layers {
@@ -32,16 +34,20 @@ impl Layers {
         root.setFrame(frame);
         root.setMasksToBounds(true);
         root.setHidden(true);
-        unsafe { ring.setCornerCurve(kCACornerCurveContinuous) };
         root.addSublayer(&ring);
         let native = LayerWindow::new(frame, &root)?;
+        let owned = OwnWindow::new(native.window().id());
+        // Never let our synthetic window participate in ordinary focus cycling.
+        native.window().set_tags(1 << 18)?;
+        native.window().clear_tags(1)?;
         Ok(Self {
+            _owned: owned,
             native,
             root,
             ring,
             gradient: None,
             fill: None,
-            halo_mask: None,
+            vector: None,
             texture: None,
         })
     }
@@ -58,7 +64,6 @@ impl Layers {
         } else if let Some(fill) = self.fill.take() {
             fill.removeFromSuperlayer();
         }
-        self.ring.setShadowOpacity(0.);
         if let Paint::Gradient {
             left,
             right,
@@ -82,30 +87,17 @@ impl Layers {
                 unsafe { &*CFRetained::as_ptr(&right).as_ptr().cast::<AnyObject>() },
             ]);
             unsafe { gradient.setColors(Some(&colors)) };
-            self.ring.setBorderColor(Some(&cg_color(0xffffffff)));
         } else {
             if let Some(gradient) = self.gradient.take() {
                 unsafe { gradient.setMask(None) };
                 gradient.removeFromSuperlayer();
                 self.root.addSublayer(&self.ring);
             }
-            let color = match paint {
-                Paint::Solid(color) | Paint::Glow(color) => color,
-                _ => unreachable!("paint must be resolved before reaching the layers"),
-            };
-            let color = cg_color(color);
-            self.ring.setBorderColor(Some(&color));
-            if matches!(paint, Paint::Glow(_)) {
-                self.ring.setShadowColor(Some(&color));
-                self.ring.setShadowRadius(10.);
-                self.ring.setShadowOffset(CGSize::ZERO);
-                self.ring.setShadowOpacity(1.);
-            }
         }
     }
 
     pub(super) fn set_scale(&self, scale: f64) -> Result<()> {
-        self.native.window.set_resolution(scale)?;
+        self.native.window().set_resolution(scale)?;
         self.root.setContentsScale(scale);
         self.ring.setContentsScale(scale);
         Ok(())
@@ -113,24 +105,37 @@ impl Layers {
 
     pub(super) fn layout(&mut self, ring: CGRect, frame: CGRect, target: Target, look: Look) {
         let bounds = CGRect::new(CGPoint::ZERO, frame.size);
-        let width = look.width;
-        self.ring.setFrame(ring);
-        let key = match look.paint {
-            Paint::Solid(color) => Key::new(ring.size, width, look.radius, target.scale, color),
-            Paint::Gradient { .. } => {
-                Key::new(ring.size, width, look.radius, target.scale, 0xffffffff)
-            }
-            _ => None,
+        let (color, pad) = match look.paint {
+            Paint::Solid(color) => (color, 0.),
+            Paint::Gradient { .. } => (0xffffffff, 0.),
+            Paint::Glow(color) => (color, 24.),
+            _ => unreachable!("paint must be resolved"),
         };
+        let ring = rect(ring.origin.x-pad, ring.origin.y-pad, ring.size.width+2.*pad, ring.size.height+2.*pad);
+        self.ring.setFrame(ring);
+        let key = Key::new(ring.size, look.width, look.radius, target.scale, color, pad);
         if self.texture != key {
             self.texture = key.filter(|key| key.install(&self.ring));
-            if self.texture.is_none() {
-                unsafe { self.ring.setContents(None) };
-            }
+            if self.texture.is_none() { unsafe { self.ring.setContents(None) }; }
         }
-        if self.texture.is_none() {
-            self.ring.setBorderWidth(width);
-            self.ring.setCornerRadius(look.radius);
+        if self.texture.is_some() {
+            if let Some(layer) = self.vector.take() { layer.removeFromSuperlayer(); }
+        } else {
+            // Rare oversized corner/texture: same contour, directly in a shape layer.
+            let vector = self.vector.get_or_insert_with(|| {
+                let layer = CAShapeLayer::new();
+                unsafe { layer.setFillRule(kCAFillRuleEvenOdd) };
+                self.ring.addSublayer(&layer);
+                layer
+            });
+            vector.setFrame(CGRect::new(CGPoint::ZERO, ring.size));
+            vector.setContentsScale(target.scale);
+            vector.setFillColor(Some(&cg_color(color)));
+            vector.setPath(Some(&ring_path(ring.size, look.width, look.radius, pad)));
+            vector.setShadowColor(Some(&cg_color(color)));
+            vector.setShadowOpacity(if pad > 0. { 1. } else { 0. });
+            vector.setShadowRadius(10.);
+            vector.setShadowOffset(CGSize::ZERO);
         }
         if let Some(gradient) = &self.gradient {
             gradient.setFrame(bounds);
@@ -147,58 +152,11 @@ impl Layers {
             ));
             fill.setCornerRadius(look.target_radius);
         }
-        let inner = (matches!(look.paint, Paint::Glow(_))
-            && look.background >> 24 == 0
-            && ring.size.width > 2. * width
-            && ring.size.height > 2. * width)
-            .then(|| {
-                rect(
-                    ring.origin.x + width,
-                    ring.origin.y + width,
-                    ring.size.width - 2. * width,
-                    ring.size.height - 2. * width,
-                )
-            });
-        self.clip_halo(
-            bounds,
-            inner,
-            ((look.radius - width) * 1.6).max(0.),
-            target.scale,
-        );
-    }
-
-    fn clip_halo(&mut self, bounds: CGRect, inner: Option<CGRect>, radius: f64, scale: f64) {
-        if let Some(inner) = inner {
-            let mask = self.halo_mask.get_or_insert_with(|| {
-                let mask = CAShapeLayer::new();
-                unsafe {
-                    mask.setFillRule(kCAFillRuleEvenOdd);
-                    self.root.setMask(Some(&mask));
-                }
-                mask
-            });
-            let path = CGMutablePath::new();
-            unsafe {
-                CGMutablePath::add_rect(Some(&path), std::ptr::null(), bounds);
-                CGMutablePath::add_rounded_rect(
-                    Some(&path),
-                    std::ptr::null(),
-                    inner,
-                    radius,
-                    radius,
-                );
-            }
-            mask.setFrame(bounds);
-            mask.setContentsScale(scale);
-            mask.setPath(Some(&path));
-        } else if self.halo_mask.take().is_some() {
-            unsafe { self.root.setMask(None) };
-        }
     }
 
     pub(super) fn hide(&self) -> Result<()> {
         self.root.setHidden(true);
-        self.native.window.order_out()?;
+        self.native.window().order_out()?;
         Ok(())
     }
 }

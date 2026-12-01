@@ -25,43 +25,42 @@ pub static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 pub static MULTI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub const DESTROYED: u32 = 1 << 8;
 pub const CREATED: u32 = 1 << 9;
-pub const TRACE_EVENT: u32 = 1 << 18;
 pub const REMOVED: u32 = 1 << 17;
-pub const OVERFLOW: u32 = 1 << 12;
 
 struct Pending {
     dirty: u32,
-    windows: [(u32, u32); 32],
+    windows: Vec<(u32, u32)>,
     wake: Option<(usize, usize)>,
 }
 static PENDING: std::sync::Mutex<Pending> = std::sync::Mutex::new(Pending {
     dirty: FOCUS | OVERVIEW | RESCAN,
-    windows: [(0, 0); 32],
+    windows: Vec::new(),
     wake: None,
 });
 
-pub fn take_pending() -> (u32, [(u32, u32); 32]) {
+pub fn take_pending(windows: &mut Vec<(u32, u32)>) -> u32 {
     let mut pending = PENDING.lock().unwrap();
-    (
-        std::mem::take(&mut pending.dirty),
-        std::mem::take(&mut pending.windows),
-    )
+    std::mem::swap(windows, &mut pending.windows);
+    std::mem::take(&mut pending.dirty)
 }
 
 fn enqueue(bits: u32, window: Option<(u32, u32)>) {
     let mut pending = PENDING.lock().unwrap();
-    let wake = pending.dirty == 0;
+    let wake = pending.dirty == 0 && pending.windows.is_empty();
     pending.dirty |= bits;
     if let Some((id, flags)) = window.filter(|&(id, flags)| id != 0 && flags != 0) {
         if let Some(slot) = pending
             .windows
             .iter_mut()
-            .find(|slot| slot.0 == id || slot.0 == 0)
+            .find(|slot| slot.0 == id)
         {
-            *slot = (id, slot.1 | flags);
+            // Preserve the final lifecycle event instead of losing its order in a bitwise OR.
+            if flags & (DESTROYED | REMOVED) != 0 { slot.1 &= !CREATED; }
+            slot.1 |= flags;
+        } else if pending.windows.len() < 1024 {
+            pending.windows.push((id, flags));
         } else {
-            pending.dirty |=
-                FOCUS | OVERVIEW | RESCAN | if flags & DESTROYED != 0 { OVERFLOW } else { 0 };
+            pending.dirty |= FOCUS | OVERVIEW | RESCAN | ORDER;
         }
     }
     if wake && let Some((source, runloop)) = pending.wake {
@@ -80,28 +79,17 @@ pub fn request(bits: u32) {
 // subscriptions miss them. 1508/1401 report application focus and active Space.
 // Local WM events 1334/1335 alone miss ordinary application focus changes.
 const EVENTS: &[u32] = &[
-    102, 103, 804, 806, 807, 808, 811, 815, 816, 1325, 1326, 1329, 1334, 1335, 1401, 1508,
+    102, 103, 723, 804, 806, 807, 808, 811, 815, 816, 1322, 1325, 1326, 1329, 1334, 1335, 1401, 1508,
 ];
 fn event_window(event: u32, bytes: &[u8]) -> Option<u32> {
     let offset = match event {
-        804..=816 => 0,
+        723 | 804..=816 | 1322 => 0,
         1325 | 1326 => 8,
         _ => return None,
     };
     Some(u32::from_ne_bytes(
         bytes.get(offset..offset + 4)?.try_into().ok()?,
     ))
-}
-static TRACE_COUNTS: [AtomicU32; EVENTS.len()] = [const { AtomicU32::new(0) }; EVENTS.len()];
-pub fn trace_pending() {
-    if TRACE.load(Ordering::Relaxed) {
-        for (i, &event) in EVENTS.iter().enumerate() {
-            let count = TRACE_COUNTS[i].swap(0, Ordering::Relaxed);
-            if count != 0 {
-                eprintln!("event={event} count={count}");
-            }
-        }
-    }
 }
 // These are process-wide notifications, with a four-argument callback ABI.
 extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, context: *mut c_void) {
@@ -119,38 +107,27 @@ extern "C" fn callback(event: u32, data: *mut c_void, len: usize, _ctx: *mut c_v
     }
     let multi = MULTI.load(Ordering::Relaxed);
     let tracked = wid == Some(TRACKED.load(Ordering::Relaxed));
-    let (mut bits, flags) = match event {
-        102 => {
-            SLEEPING.store(true, Ordering::Release);
-            (FOCUS, 0)
+    let (bits, flags) = match event {
+        102 | 103 => {
+            SLEEPING.store(event == 102, Ordering::Release);
+            (if event == 102 { FOCUS } else { FOCUS | ORDER | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN }, 0)
         }
-        103 => {
-            SLEEPING.store(false, Ordering::Release);
-            (
-                FOCUS | ORDER | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN,
-                0,
-            )
-        }
-        804 | 1326 => (
-            OVERVIEW | if tracked { FOCUS } else { 0 },
-            MEMBERSHIP | if event == 804 { DESTROYED } else { REMOVED },
-        ),
-        806 | 807 if multi || tracked => (GEOMETRY, GEOMETRY),
-        808 | 811 if multi || tracked => (if event == 808 { FOCUS } else { 0 }, ORDER),
-        808 => (FOCUS, 0), // A subscribed sibling can become key.
-        815 | 816 if multi || tracked => (if tracked { FOCUS } else { 0 }, MEMBERSHIP),
-        1325 => (OVERVIEW, CREATED | MEMBERSHIP),
+        804 | 1326 => (if tracked { FOCUS } else { 0 }, MEMBERSHIP | if event == 804 { DESTROYED } else { REMOVED }),
+        806 | 807 if multi || tracked => (0, GEOMETRY),
+        808 => (FOCUS, ORDER),
+        811 => (0, ORDER),
+        815 | 816 => (if tracked { FOCUS } else { 0 }, MEMBERSHIP),
+        1325 => (0, CREATED | MEMBERSHIP),
         1329 | 1401 => (FOCUS | ORDER | OVERVIEW | RESCAN, 0),
-        1334 | 1335 | 1508 => (FOCUS | ORDER, 0),
-        _ => (0, 0),
+        723 | 1322 | 1334 | 1335 | 1508 => (FOCUS, 0),
+        _ => return,
     };
-    if TRACE.load(Ordering::Relaxed)
-        && let Some(i) = EVENTS.iter().position(|&e| e == event)
-    {
-        TRACE_COUNTS[i].fetch_add(1, Ordering::Relaxed);
-        bits |= TRACE_EVENT;
+    if TRACE.load(Ordering::Relaxed) {
+        eprintln!("event={event} wid={wid:?}");
     }
-    if bits != 0 || flags != 0 {
+    if flags != 0 && wid.is_none() {
+        request(bits | RESCAN | FOCUS | OVERVIEW);
+    } else if bits != 0 || flags != 0 {
         enqueue(bits, wid.map(|id| (id, flags)));
     }
 }

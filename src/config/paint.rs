@@ -35,64 +35,36 @@ impl Paint {
     pub fn resolved(self) -> Self {
         match self {
             Self::Accent => Self::Solid(crate::skylight::system::colors().0),
-            Self::Appearance { light, dark } => {
-                Self::Solid(if crate::skylight::system::colors().1 {
-                    dark
-                } else {
-                    light
-                })
-            }
+            Self::Appearance { light, dark } => Self::Solid(if crate::skylight::system::colors().1 { dark } else { light }),
             paint => paint,
         }
     }
 
     pub(super) fn parse(value: &str) -> Result<Self> {
-        if value == "accent" {
-            return Ok(Self::Accent);
+        let args = |prefix: &str| value.strip_prefix(prefix).and_then(|s| s.strip_suffix(')'));
+        if value == "accent" { return Ok(Self::Accent); }
+        if let Some(color) = args("glow(") { return Ok(Self::Glow(argb(color)?)); }
+        if let Some(colors) = args("appearance(") {
+            let (light, dark) = colors.split_once(',').ok_or("appearance requires two colors")?;
+            return Ok(Self::Appearance { light: argb(light.trim())?, dark: argb(dark.trim())? });
         }
-        if let Some(colors) = value
-            .strip_prefix("appearance(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            let (light, dark) = colors
-                .split_once(',')
-                .ok_or("appearance requires light and dark colors")?;
-            return Ok(Self::Appearance {
-                light: argb(light.trim())?,
-                dark: argb(dark.trim())?,
-            });
-        }
-        if let Some(color) = value
-            .strip_prefix("glow(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            return Ok(Self::Glow(argb(color)?));
-        }
-        if let Some(stops) = value
-            .strip_prefix("gradient(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
+        if let Some(stops) = args("gradient(") {
             let mut left = None;
             let mut right = None;
             for stop in stops.split(',') {
                 let (corner, color) = stop.trim().split_once('=').ok_or("invalid gradient stop")?;
                 let color = argb(color.trim())?;
-                match corner.trim() {
-                    "top_left" if left.is_none() => left = Some((color, true)),
-                    "bottom_left" if left.is_none() => left = Some((color, false)),
-                    "bottom_right" if right.is_none() => right = Some((color, true)),
-                    "top_right" if right.is_none() => right = Some((color, false)),
+                let (slot, descending) = match corner.trim() {
+                    "top_left" => (&mut left, true),
+                    "bottom_left" => (&mut left, false),
+                    "bottom_right" => (&mut right, true),
+                    "top_right" => (&mut right, false),
                     _ => return Err("invalid gradient corner".into()),
-                }
+                };
+                if slot.replace((color, descending)).is_some() { return Err("duplicate gradient side".into()); }
             }
-            if let (Some((left, descending)), Some((right, other))) = (left, right)
-                && descending == other
-            {
-                return Ok(Self::Gradient {
-                    left,
-                    right,
-                    descending,
-                });
+            if let (Some((left, descending)), Some((right, other))) = (left, right) && descending == other {
+                return Ok(Self::Gradient { left, right, descending });
             }
             return Err("gradient needs opposite corners".into());
         }

@@ -1,7 +1,7 @@
 use super::ffi::*;
 use super::{
     TRACE, Target, owned,
-    windows::{Spaces, classify, owner_of, query_ids},
+    windows::{Spaces, candidate, classify, classify_real, owner_of, plausible, query_ids},
 };
 use std::sync::atomic::Ordering;
 
@@ -54,32 +54,18 @@ pub(super) fn app_allowed(config: &crate::Config, owner: i32) -> bool {
         return config.whitelist.is_empty();
     }
     let running = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
-    let bundle = running
-        .as_ref()
-        .and_then(|app| app.bundleIdentifier())
-        .map(|s| s.to_string());
-    let name = running
-        .as_ref()
-        .and_then(|app| app.localizedName())
-        .map(|s| s.to_string());
+    let bundle = running.as_ref().and_then(|app| app.bundleIdentifier()).map(|s| s.to_string());
+    let name = running.as_ref().and_then(|app| app.localizedName()).map(|s| s.to_string());
     let mut bytes = [0u8; 256];
-    let length = unsafe { libc::proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
-    let process =
-        (length > 0).then(|| String::from_utf8_lossy(&bytes[..length as usize]).into_owned());
-    let matches = |list: &[String]| {
-        [&name, &process, &bundle]
-            .into_iter()
-            .flatten()
-            .any(|name| list.contains(name))
-    };
-    !bundle
-        .as_ref()
-        .is_some_and(|id| config.exclude_apps.contains(id))
-        && !matches(&config.blacklist)
+    let len = unsafe { libc::proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    let process = (len > 0).then(|| String::from_utf8_lossy(&bytes[..len as usize]).into_owned());
+    let matches = |list: &[String]| [&name, &process, &bundle].into_iter().flatten().any(|n| list.contains(n));
+    !bundle.as_ref().is_some_and(|id| config.exclude_apps.contains(id)) && !matches(&config.blacklist)
         && (config.whitelist.is_empty() || matches(&config.whitelist))
 }
 
 // Keep the focused app subscribed, so an untracked sibling can become key.
+#[derive(Default)]
 pub struct Focus {
     pub id: u32,
     pub owner: i32,
@@ -100,17 +86,15 @@ pub fn focused(
             return None;
         }
         if psn == [0, 0] || visible_spaces.visible.is_empty() {
-            return Some(Focus {
-                id: 0,
-                owner: 0,
-                target: None,
-                windows: Vec::new(),
-            });
+            return Some(Focus::default());
         }
         if SLSGetConnectionIDForPSN(cid, &psn, &mut owner) != 0 || owner == 0 {
             return None;
         }
-        let ax = config.ax_focus.then(|| ax_window(owner)).flatten();
+        if super::own_connection(owner) {
+            return Some(Focus::default());
+        }
+        let ax = config.ax_focus.then(|| ax_window(owner)).flatten().filter(|&id| id != 0);
         let spaces: Vec<_> = visible_spaces
             .visible
             .iter()
@@ -144,63 +128,38 @@ pub fn focused(
         if count < 0 {
             return None;
         }
-        let mut windows = Vec::with_capacity(count as usize);
+        let mut windows = Vec::new();
         let mut native = None;
         let mut accessible = None;
-        let allowed = owner != cid && app_allowed(config, owner);
-        // Select a single candidate before consulting border eligibility.
+        let allowed = app_allowed(config, owner);
         for index in 0..count {
-            if !SLSWindowIteratorAdvance(&*iter) {
-                return None;
-            }
+            if !SLSWindowIteratorAdvance(&*iter) { return None; }
             let id = SLSWindowIteratorGetWindowID(&*iter);
-            if id == 0 {
-                continue;
+            if id == 0 { continue; }
+            if plausible(&iter) { windows.push(id); }
+            let is_ax = ax == Some(id);
+            if !is_ax && (native.is_some() || accessible.is_some()) { continue; }
+            let real = candidate(&iter);
+            if TRACE.load(Ordering::Relaxed) {
+                eprintln!("focus wid={id} tags={:#x} attrs={:#x} level={} candidate={real:?}", SLSWindowIteratorGetTags(&*iter), SLSWindowIteratorGetAttributes(&*iter), SLSWindowIteratorGetLevel(&*iter));
             }
-            windows.push(id);
-            if native.is_some() && ax != Some(id) {
-                continue;
-            }
-            let known = previous.filter(|t| t.id == id && t.owner == owner);
-            let target = if allowed {
-                classify(&iter, index as isize, visible_spaces, Some(owner), known)
-            } else {
-                Some(None)
-            };
-            let selected = (id, target);
-            native.get_or_insert(selected);
-            if ax == Some(id) {
-                accessible = Some(selected);
-            }
+            // A valid AX identity is authoritative even if it is ineligible.
+            if !is_ax && real == Some(false) { continue; }
+            let target = if !allowed || real == Some(false) { Some(None) }
+                else if real.is_none() { None }
+                else { classify_real(&iter, index as isize, visible_spaces, Some(owner), previous) };
+            if is_ax { accessible = Some((id, target)); }
+            else { native = Some((id, target)); }
         }
-        if let Some(id) = ax.filter(|_| accessible.is_none())
-            && owner_of(id) == Some(owner)
-        {
-            let iter = query_ids([id])?;
-            if SLSWindowIteratorAdvance(&*iter) {
-                let target = if allowed {
-                    classify(
-                        &iter,
-                        0,
-                        visible_spaces,
-                        Some(owner),
-                        previous.filter(|t| t.id == id && t.owner == owner),
-                    )
-                } else {
-                    Some(None)
-                };
-                accessible = Some((id, target));
-                windows.push(id);
+        if let Some(id) = ax.filter(|_| accessible.is_none()) && owner_of(id) == Some(owner) {
+            if let Some(iter) = query_ids([id]) && SLSWindowIteratorAdvance(&*iter) && SLSWindowIteratorGetWindowID(&*iter) == id {
+                accessible = Some((id, if allowed { classify(&iter, 0, visible_spaces, Some(owner), previous) } else { Some(None) }));
             }
         }
         let (id, target) = accessible.or(native).unwrap_or((0, Some(None)));
+        if id != 0 { windows.push(id); }
         windows.sort_unstable();
         windows.dedup();
-        Some(Focus {
-            id,
-            owner,
-            target: target?,
-            windows,
-        })
+        Some(Focus { id, owner, target: target?, windows })
     }
 }

@@ -1,13 +1,14 @@
 mod layers;
-mod native;
 mod slices;
 
 use crate::Result;
 use crate::config::{Paint, Placement, Style};
 use crate::skylight::{self, Target};
-use cgs::compositor::{CgsWindow, LayerTransaction, WindowTransaction};
+use cgs::compositor::{LayerTransaction, LayerWindow, WindowTransaction};
 use layers::Layers;
-pub use native::supported;
+pub fn supported() -> bool {
+    LayerWindow::supported()
+}
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
@@ -37,6 +38,7 @@ struct Applied {
     target: Target,
     look: Look,
     frame: CGRect,
+    ring: CGRect,
 }
 
 #[derive(Default)]
@@ -100,35 +102,27 @@ impl Border {
         Ok(())
     }
 
-    fn show(
-        &mut self,
-        mut target: Target,
-        style: Style,
-        focused: bool,
-        reorder: bool,
-        update: &mut Update,
-    ) -> Result<()> {
-        let target_radius = style.corner_radius.fixed().or(target.radius).unwrap_or(10.);
-        if !style.hidpi {
-            target.scale = 1.;
-        }
+    fn show(&mut self, mut target: Target, style: Style, focused: bool, reorder: bool, update: &mut Update) -> Result<()> {
+        if !style.hidpi() { target.scale = 1.; }
         let paint = style.paint(focused);
-        let width = (style.width * target.scale).round().max(1.) / target.scale;
-        let expansion = match style.placement {
-            Placement::Outside => width,
-            Placement::Center => width / 2.,
-            Placement::Inside => 0.,
+        let width = (style.width() * target.scale).round().max(1.) / target.scale;
+        let expansion = match (style.below(), style.placement()) {
+            (true, _) | (_, Placement::Outside) => width,
+            (_, Placement::Center) => width / 2.,
+            (_, Placement::Inside) => 0.,
         };
-        let outline = exterior(target.frame, expansion, target.scale);
-        let radius = if target_radius == 0. {
-            0.
-        } else {
-            (target_radius + expansion).min(outline.size.width.min(outline.size.height) / 2.)
-        };
+        let t = target.frame;
+        let outline = rect(t.origin.x - expansion, t.origin.y - expansion,
+            t.size.width + 2. * expansion, t.size.height + 2. * expansion);
+        let half = t.size.width.min(t.size.height) / 2.;
+        let target_radius = style.radius().or(target.radius).unwrap_or(10.).min(half);
+        // Continuous-corner approximation shared by cached and vector paths.
+        let extent = (target_radius * 1.5).min(half);
+        let radius = if extent == 0. { 0. } else { extent + expansion };
         let look = Look {
             paint,
-            background: if style.below { style.background } else { 0 },
-            below: style.below,
+            background: if style.below() { style.background() } else { 0 },
+            below: style.below(),
             width,
             radius,
             target_radius,
@@ -138,30 +132,17 @@ impl Border {
             return Ok(());
         }
 
-        let glow = if matches!(paint, Paint::Glow(_)) {
-            24.
-        } else {
-            0.
-        };
+        let glow = if matches!(paint, Paint::Glow(_)) { 24. } else { 0. };
         let frame = exterior(outline, glow, target.scale);
         let size_changed = old.is_none_or(|p| p.frame.size != frame.size);
         let scale_changed = old.is_none_or(|p| p.target.scale != target.scale);
-        let space_changed =
-            old.is_none_or(|p| p.target.space != target.space || p.target.sticky != target.sticky);
-        let appearance =
-            old.is_none_or(|p| p.look.paint != paint || p.look.background != look.background);
-        let layer_changes = size_changed
-            || scale_changed
-            || space_changed
-            || old.is_none_or(|p| {
-                p.look != look
-                    || p.target.frame.size != target.frame.size
-                    || (look.background >> 24 != 0
-                        && (p.target.frame.origin.x - p.frame.origin.x
-                            != target.frame.origin.x - frame.origin.x
-                            || p.target.frame.origin.y - p.frame.origin.y
-                                != target.frame.origin.y - frame.origin.y))
-            });
+        let space_changed = old.is_none_or(|p| (p.target.space, p.target.sticky) != (target.space, target.sticky));
+        let appearance = old.is_none_or(|p| (p.look.paint, p.look.background) != (paint, look.background));
+        let ring = rect(outline.origin.x - frame.origin.x,
+            frame.origin.y + frame.size.height - outline.origin.y - outline.size.height,
+            outline.size.width, outline.size.height);
+        let layer_changes = size_changed || scale_changed || space_changed
+            || old.is_none_or(|p| p.look != look || p.ring != ring);
         if layer_changes {
             update.layers();
         }
@@ -174,7 +155,7 @@ impl Border {
         if space_changed && old.is_some() {
             layers.hide()?;
         }
-        let window = &layers.native.window;
+        let window = layers.native.window();
         if space_changed {
             const STICKY: u64 = 1 << 11;
             if !target.sticky && old.is_none_or(|p| p.target.sticky) {
@@ -185,20 +166,11 @@ impl Border {
                 window.set_tags(STICKY)?;
             }
         }
-        let stack_changed = old.is_none_or(|p| {
-            p.target.id != target.id
-                || p.target.level != target.level
-                || p.target.sublevel != target.sublevel
-                || p.look.below != look.below
-        });
+        let stack_key = |t: Target, below| (t.id, t.owner, t.level, t.sublevel, below);
+        let stack_changed = old.is_none_or(|p| stack_key(p.target, p.look.below) != stack_key(target, look.below));
         if stack_changed {
             window.set_level(target.level)?;
-            let sublevel = if look.below {
-                target.sublevel
-            } else {
-                target.sublevel.saturating_add(1)
-            };
-            window.set_sublevel(sublevel)?;
+            window.set_sublevel(target.sublevel)?;
         }
         if scale_changed {
             layers.set_scale(target.scale)?;
@@ -208,33 +180,25 @@ impl Border {
         }
         if layer_changes {
             layers.root.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
-            let ring = rect(glow, glow, outline.size.width, outline.size.height);
             layers.layout(ring, frame, target, look);
             layers.root.setHidden(false);
         }
 
-        let window = &layers.native.window;
+        let window = layers.native.window();
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
         let order = stack_changed || reorder || space_changed;
-        if order && look.below {
-            window.order_below(Some(target.id))?;
-        }
-        if size_changed || moved || (order && !look.below) {
+        if size_changed || moved || order {
             let tx = update.windows()?;
             if size_changed {
                 tx.set_rounded_frame(window, frame, 0.)?;
             } else if moved {
                 tx.move_window(window, frame.origin);
             }
-            if order && !look.below {
-                tx.order_above(window, &CgsWindow::from_existing(target.id));
+            if order {
+                tx.order_relative(window, target.id, look.below);
             }
         }
-        self.applied = Some(Applied {
-            target,
-            look,
-            frame,
-        });
+        self.applied = Some(Applied { target, look, frame, ring });
         Ok(())
     }
 }

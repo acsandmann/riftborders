@@ -1,4 +1,4 @@
-use super::{FOCUS, MEMBERSHIP, ORDER, OVERVIEW, RESCAN, request};
+use super::{FOCUS, ORDER, OVERVIEW, RESCAN, request};
 use objc2_app_kit::{NSColor, NSColorSpace};
 use objc2_core_foundation::*;
 use std::{
@@ -17,15 +17,9 @@ thread_local! {
     static COLORS: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
 }
 
+pub fn invalidate_appearance() { COLORS.set(None); }
 pub fn colors() -> (u32, bool) {
-    COLORS.get().unwrap_or_else(read_appearance)
-}
-
-pub fn invalidate_appearance() {
-    COLORS.set(None);
-}
-
-fn read_appearance() -> (u32, bool) {
+    if let Some(colors) = COLORS.get() { return colors; }
     let key = CFString::from_static_str("AppleInterfaceStyle");
     let dark = unsafe {
         CFPreferencesSynchronize(
@@ -42,14 +36,10 @@ fn read_appearance() -> (u32, bool) {
     }
     .and_then(|value| value.downcast::<CFString>().ok())
     .is_some_and(|value| *value == *CFString::from_static_str("Dark"));
-    let accent = NSColor::controlAccentColor()
-        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
-        .map_or(0xff007aff, |color| {
-            let byte = |value: f64| (value.clamp(0., 1.) * 255.).round() as u32;
-            0xff000000
-                | (byte(color.redComponent()) << 16)
-                | (byte(color.greenComponent()) << 8)
-                | byte(color.blueComponent())
+    let accent = NSColor::controlAccentColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+        .map_or(0xff007aff, |c| {
+            let byte = |x: f64| (x.clamp(0., 1.) * 255.).round() as u8;
+            u32::from_be_bytes([255, byte(c.redComponent()), byte(c.greenComponent()), byte(c.blueComponent())])
         });
     COLORS.set(Some((accent, dark)));
     (accent, dark)
@@ -102,7 +92,7 @@ unsafe extern "C-unwind" fn changed(
         request(FOCUS);
     } else if *name == *CFString::from_static_str(UNLOCK) {
         LOCKED.store(false, Ordering::Release);
-        request(FOCUS | MEMBERSHIP | ORDER | RESCAN | OVERVIEW);
+        request(FOCUS | ORDER | RESCAN | OVERVIEW);
     } else {
         request(APPEARANCE);
     }
