@@ -391,14 +391,17 @@ pub(super) fn run(
     socket: PathBuf,
     legacy: bool,
 ) -> Result<()> {
-    if !border::supported() {
-        return Err("SkyLight direct layer windows unavailable".into());
+    let runloop = CFRunLoop::current().ok_or("no run loop")?;
+    // AppKit uses the same Mach port. Install our SkyLight event callback first.
+    let _events = EventPort::new(&runloop)?;
+    // Install AppKit's WMBridge delegate before creating any SkyLight windows.
+    if !objc2_app_kit::NSApplication::load() {
+        return Err("AppKit initialization failed".into());
     }
     TRACE.store(
         std::env::var_os("RIFTBORDERS_TRACE").is_some(),
         Ordering::Relaxed,
     );
-    let runloop = CFRunLoop::current().ok_or("no run loop")?;
     let commands = Rc::new(Commands::new(socket)?);
     let _watch = watch::Watch::new(&runloop, commands.fd())?;
     let config_path = Config::path(home, path)?;
@@ -436,7 +439,6 @@ pub(super) fn run(
     };
     let source =
         unsafe { CFRunLoopSource::new(None, 0, &mut context) }.ok_or("no run loop source")?;
-    let _events = EventPort::new(&runloop)?;
     let _system = system::SystemNotifications::new();
     unsafe {
         runloop.add_source(Some(&source), kCFRunLoopCommonModes);

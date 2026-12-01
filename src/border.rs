@@ -1,13 +1,12 @@
 mod layers;
 mod slices;
 
-use cgs::compositor::{LayerTransaction, LayerWindow, WindowTransaction};
+use cgs::compositor::{LayerTransaction, WindowTransaction};
 use layers::Layers;
 
 use crate::Result;
 use crate::config::{Paint, Placement, Style};
 use crate::skylight::{self, Target};
-pub fn supported() -> bool { LayerWindow::supported() }
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
@@ -178,7 +177,7 @@ impl Border {
         if space_changed && old.is_some() {
             layers.hide()?;
         }
-        let window = layers.native.window();
+        let window = &layers.window;
         if space_changed {
             const STICKY: u64 = 1 << 11;
             if !target.sticky && old.is_none_or(|p| p.target.sticky) {
@@ -208,13 +207,14 @@ impl Border {
             layers.root.setHidden(false);
         }
 
-        let window = layers.native.window();
+        let window = &layers.window;
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
         let order = stack_changed || reorder || space_changed;
         if size_changed || moved || order {
             let tx = update.windows()?;
             if size_changed {
                 tx.set_rounded_frame(window, frame, 0.)?;
+                layers.surface.set_bounds_in(tx, CGRect::new(CGPoint::ZERO, frame.size));
             } else if moved {
                 tx.move_window(window, frame.origin);
             }

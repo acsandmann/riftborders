@@ -1,4 +1,4 @@
-use cgs::compositor::LayerWindow;
+use cgs::compositor::{CgsWindow, WindowSurface};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -20,7 +20,9 @@ pub(super) fn cg_color(argb: u32) -> CFRetained<CGColor> {
 }
 
 pub(super) struct Layers {
-    pub(super) native: LayerWindow,
+    // Drop the CA surface while its owning window is still alive.
+    pub(super) surface: WindowSurface,
+    pub(super) window: CgsWindow,
     _owned: OwnWindow,
     pub(super) root: Retained<CALayer>,
     ring: Retained<CALayer>,
@@ -40,14 +42,20 @@ impl Layers {
         root.setMasksToBounds(true);
         root.setHidden(true);
         root.addSublayer(&ring);
-        let native = LayerWindow::new(frame, &root)?;
-        let owned = OwnWindow::new(native.window().id());
+        // SkyLight bridges buffered windows for cross-process ordering. Bind the
+        // layer tree to a compositor surface and leave the window backing undrawn.
+        let window = CgsWindow::new(frame)?;
+        let owned = OwnWindow::new(window.id());
         // Never let our synthetic window participate in ordinary focus cycling.
-        native.window().set_tags(1 << 18)?;
-        native.window().clear_tags(1)?;
+        window.set_tags(1 << 18)?;
+        window.clear_tags(1)?;
+        window.set_opacity(false)?;
+        window.disable_shadow();
+        let surface = WindowSurface::new_scaled(window.id(), frame, &root, 1.)?;
         Ok(Self {
             _owned: owned,
-            native,
+            surface,
+            window,
             root,
             ring,
             gradient: None,
@@ -97,7 +105,7 @@ impl Layers {
     }
 
     pub(super) fn set_scale(&self, scale: f64) -> Result<()> {
-        self.native.window().set_resolution(scale)?;
+        self.surface.set_scale(scale)?;
         self.root.setContentsScale(scale);
         self.ring.setContentsScale(scale);
         Ok(())
@@ -165,7 +173,7 @@ impl Layers {
 
     pub(super) fn hide(&self) -> Result<()> {
         self.root.setHidden(true);
-        self.native.window().order_out()?;
+        self.window.order_out()?;
         Ok(())
     }
 }
