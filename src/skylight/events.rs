@@ -73,13 +73,14 @@ pub fn request(bits: u32) { enqueue(bits, None); }
 // Global 1325/1326 observe WindowManager backdrops; connection-local
 // subscriptions miss them. 1508/1401 report application focus and active Space.
 // Local WM events 1334/1335 alone miss ordinary application focus changes.
+// Generic window updates (723) also fire during movement. Focus is tracked
+// through front-application, ordering, and window lifecycle notifications.
 const EVENTS: &[u32] = &[
-    102, 103, 723, 804, 806, 807, 808, 811, 815, 816, 1322, 1325, 1326, 1329, 1334, 1335, 1401,
-    1508,
+    102, 103, 804, 806, 807, 808, 811, 815, 816, 1322, 1325, 1326, 1329, 1334, 1335, 1401, 1508,
 ];
 fn event_window(event: u32, bytes: &[u8]) -> Option<u32> {
     let offset = match event {
-        723 | 804..=816 | 1322 => 0,
+        804..=816 | 1322 => 0,
         1325 | 1326 => 8,
         _ => return None,
     };
@@ -126,7 +127,7 @@ extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, _ctx: *
         815 | 816 => (if tracked { FOCUS } else { 0 }, MEMBERSHIP),
         1325 => (0, CREATED | MEMBERSHIP),
         1329 | 1401 => (FOCUS | ORDER | OVERVIEW | RESCAN, 0),
-        723 | 1322 | 1334 | 1335 | 1508 => (FOCUS, 0),
+        1322 | 1334 | 1335 | 1508 => (FOCUS, 0),
         _ => return,
     };
     if TRACE.load(Ordering::Relaxed) {
@@ -144,7 +145,8 @@ unsafe extern "C-unwind" fn display_changed(
     _: CGDisplayChangeSummaryFlags,
     _: *mut c_void,
 ) {
-    request(FOCUS | DISPLAYS_CHANGED | OVERVIEW | RESCAN);
+    // A position-only move queued with the previous display seed may be discarded.
+    request(FOCUS | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN);
 }
 
 pub fn install_wake(source: &CFRunLoopSource, runloop: &CFRunLoop) {
@@ -216,7 +218,7 @@ impl Drop for EventPort {
 
 fn subscription(event: u32, register: bool) -> i32 {
     unsafe {
-        if matches!(event, 723 | 1322 | 1325 | 1326 | 1401 | 1508) {
+        if matches!(event, 1322 | 1325 | 1326 | 1401 | 1508) {
             let call = if register {
                 SLSRegisterNotifyProc
             } else {

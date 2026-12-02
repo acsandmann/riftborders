@@ -19,13 +19,13 @@ fn run() -> Result<()> {
     let mut operation = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--help" | "-h" => {
+            "--help" | "-h" | "help" => {
                 println!(
                     "riftborders [stop|reload|status|enable|disable|config|doctor] [--config PATH] [--janky] [key=value ...]\nConfig: ~/.config/riftborders/config.toml. Run 'riftborders reload' after editing."
                 );
                 return Ok(());
             }
-            "--version" | "-v" | "-V" => {
+            "--version" | "-v" | "-V" | "version" => {
                 println!("riftborders {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }

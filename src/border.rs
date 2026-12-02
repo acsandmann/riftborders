@@ -213,7 +213,9 @@ impl Border {
         let window = &layers.window;
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
         let order = stack_changed || reorder || space_changed;
-        if size_changed || moved || order {
+        let fast_moved = moved && !layer_changes && !order
+            && skylight::move_overlay(window.id(), frame.origin);
+        if !fast_moved && (size_changed || moved || order) {
             let tx = update.windows()?;
             if size_changed {
                 tx.set_rounded_frame(window, frame, 0.)?;
