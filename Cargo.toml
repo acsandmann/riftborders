@@ -5,6 +5,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+dispatch2 = "0.3.1"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSColor", "NSColorSpace", "NSScreen"] }
 cgs = { version = "0.5.6" }
 objc2 = "0.6.2"
@@ -15,6 +16,9 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+
+[build-dependencies]
+cc = "1"
 
 [profile.release]
 lto = true

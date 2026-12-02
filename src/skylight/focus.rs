@@ -1,41 +1,16 @@
 use std::sync::atomic::Ordering;
 
 use super::ffi::*;
-use super::windows::{Spaces, candidate, classify, owner_of, plausible, query_ids};
-use super::{TRACE, Target, connection_pid, owned};
+use super::windows::{Spaces, Window, owner_of, query_ids, visit_windows};
+use super::{TRACE, Target, connection_pid};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
-    fn AXUIElementCreateApplication(pid: i32) -> *mut CFType;
-    fn AXUIElementCopyAttributeValue(app: &CFType, attr: &CFString, value: *mut *mut CFType)
-    -> i32;
-    fn AXUIElementSetMessagingTimeout(app: &CFType, seconds: f32) -> i32;
-    fn _AXUIElementGetWindow(window: &CFType, id: *mut u32) -> i32;
+
 }
 
 pub fn ax_trusted() -> bool { unsafe { AXIsProcessTrusted() } }
-
-fn ax_window(owner: i32) -> Option<u32> {
-    unsafe {
-        let app = owned(AXUIElementCreateApplication(connection_pid(owner)?))?;
-        if AXUIElementSetMessagingTimeout(&app, 0.025) != 0 {
-            return None;
-        }
-        let mut value = std::ptr::null_mut();
-        if AXUIElementCopyAttributeValue(
-            &app,
-            &CFString::from_static_str("AXFocusedWindow"),
-            &mut value,
-        ) != 0
-        {
-            return None;
-        }
-        let value = owned(value)?;
-        let mut id = 0;
-        (_AXUIElementGetWindow(&value, &mut id) == 0).then_some(id)
-    }
-}
 
 pub(super) fn app_allowed(config: &crate::Config, owner: i32) -> bool {
     if !config.filters_apps() {
@@ -93,97 +68,63 @@ pub fn focused(
         if super::own_connection(owner) {
             return Some((Focus::default(), None));
         }
-        let ax = config.ax_focus.then(|| ax_window(owner)).flatten().filter(|&id| id != 0);
-        let spaces: Vec<_> =
-            visible_spaces.visible.iter().map(|&id| CFNumber::new_i64(id as i64)).collect();
-        let spaces = CFArray::from_retained_objects(&spaces);
-        let owner_value = CFNumber::new_i32(owner);
-        let options = CFNumber::new_i32(2);
-        let values: [&CFType; 3] = [
-            (*owner_value).as_ref(),
-            (*spaces).as_ref(),
-            (*options).as_ref(),
-        ];
-        let dictionary = CFDictionary::from_slices(
-            &[
-                SLSWindowQueryKeyOwner,
-                SLSWindowQueryKeySpaces,
-                SLSWindowQueryKeyWorkspaceWindowListOptions,
-            ],
-            &values,
-        );
-        let query = owned(SLSWindowQueryCreate(
-            (&*dictionary as *const CFDictionary<CFString, CFType>).cast(),
-        ))?;
-        let result = owned(SLSWindowQueryRun(cid, &*query, 2))?;
-        let iter = owned(SLSWindowQueryResultCopyWindows(&*result))?;
-        let count = SLSWindowIteratorGetCount(&*iter);
-        if TRACE.load(Ordering::Relaxed) {
+        let ax = config
+            .ax_focus
+            .then(|| connection_pid(owner))
+            .flatten()
+            .map(|pid| rb_ax_focused_window(pid))
+            .filter(|&id| id != 0);
+        let spaces = &visible_spaces.visible;
+        let iter = rb_copy_app_windows(cid, owner, spaces.as_ptr(), spaces.len())?;
+        let trace = TRACE.load(Ordering::Relaxed);
+        if trace {
+            let count = SLSWindowIteratorGetCount(&*iter);
             eprintln!("focus owner={owner} count={count}");
-        }
-        if count < 0 {
-            return None;
         }
         let mut windows = Vec::new();
         let mut selected = None;
         let allowed = app_allowed(config, owner);
-        for index in 0..count {
-            if !SLSWindowIteratorAdvance(&*iter) {
-                return None;
-            }
-            let id = SLSWindowIteratorGetWindowID(&*iter);
-            if id == 0 {
-                continue;
-            }
-            let plausible = plausible(&iter, id);
-            if plausible {
-                windows.push(id);
-            }
-            let is_ax = ax == Some(id);
-            if !is_ax && selected.is_some() {
-                continue;
-            }
-            let real = candidate(&iter, id, plausible);
-            if TRACE.load(Ordering::Relaxed) {
-                eprintln!(
-                    "focus wid={id} tags={:#x} attrs={:#x} level={} candidate={:?}",
-                    SLSWindowIteratorGetTags(&*iter),
-                    SLSWindowIteratorGetAttributes(&*iter),
-                    SLSWindowIteratorGetLevel(&*iter),
-                    real.map(|geometry| geometry.is_some())
-                );
-            }
-            // A valid AX identity is authoritative even if it is ineligible.
-            if !is_ax && matches!(real, Some(None)) {
-                continue;
-            }
+        let select = |window: &Window, geometry| {
             let target = if allowed {
-                classify(
-                    &iter,
-                    index as isize,
-                    visible_spaces,
-                    Some(owner),
-                    previous,
-                    real,
-                )
+                window.target(visible_spaces, Some(owner), previous, geometry)
             } else {
                 Some(None)
             };
-            selected = Some((id, target));
-        }
+            (window.id, target)
+        };
+        visit_windows(&iter, |window| {
+            if window.id == 0 {
+                return Some(());
+            }
+            let plausible = window.plausible();
+            if plausible {
+                windows.push(window.id);
+            }
+
+            // AX wins even if its window is ineligible. Otherwise use the
+            // first visible candidate in WindowServer stacking order.
+            let is_ax = ax == Some(window.id);
+            if is_ax || selected.is_none() {
+                let geometry = window.geometry(plausible);
+                if trace {
+                    window.trace_candidate(geometry.as_ref().map(Option::is_some));
+                }
+                if is_ax || !matches!(geometry, Some(None)) {
+                    selected = Some(select(&window, geometry));
+                }
+            }
+            Some(())
+        })?;
         if let Some(id) = ax.filter(|id| selected.is_none_or(|(wid, _)| wid != *id))
             && owner_of(id) == Some(owner)
             && let Some(iter) = query_ids([id])
-            && SLSWindowIteratorAdvance(&*iter)
-            && SLSWindowIteratorGetWindowID(&*iter) == id
         {
-            let target = if allowed {
-                let geometry = candidate(&iter, id, plausible(&iter, id));
-                classify(&iter, 0, visible_spaces, Some(owner), previous, geometry)
-            } else {
-                Some(None)
-            };
-            selected = Some((id, target));
+            visit_windows(&iter, |window| {
+                if window.id == id {
+                    selected = Some(select(&window, window.geometry(window.plausible())));
+                }
+                Some(())
+            });
         }
         let (id, target) = selected.unwrap_or((0, Some(None)));
         if id != 0 {
@@ -191,6 +132,10 @@ pub fn focused(
         }
         windows.sort_unstable();
         windows.dedup();
-        Some((Focus { id, owner, windows }, target?))
+        let target = target?;
+        if trace {
+            eprintln!("focus id={id} target={target:?}");
+        }
+        Some((Focus { id, owner, windows }, target))
     }
 }

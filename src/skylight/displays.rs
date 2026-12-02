@@ -13,7 +13,7 @@ pub(super) fn with_displays<T>(read: impl FnOnce(&[(CGRect, f64)]) -> T) -> T {
                 == CGError::Success
             {
                 for &id in &ids[..count as usize] {
-                    let Some(mode) = (unsafe { CGDisplayCopyDisplayMode(id) }) else {
+                    let Some(mode) = CGDisplayCopyDisplayMode(id) else {
                         continue;
                     };
                     let width = CGDisplayMode::width(Some(&mode));

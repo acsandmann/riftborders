@@ -13,6 +13,15 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
 }
 
+fn inset(r: CGRect, distance: f64) -> CGRect {
+    rect(
+        r.origin.x + distance,
+        r.origin.y + distance,
+        r.size.width - 2. * distance,
+        r.size.height - 2. * distance,
+    )
+}
+
 fn exterior(r: CGRect, width: f64, scale: f64) -> CGRect {
     let x = ((r.origin.x - width) * scale).floor() / scale;
     let y = ((r.origin.y - width) * scale).floor() / scale;
@@ -38,6 +47,34 @@ struct Look {
     width: f64,
     radius: f64,
     target_radius: f64,
+}
+
+impl Look {
+    fn for_window(target: Target, style: Style, focused: bool) -> (Self, CGRect) {
+        let paint = style.paint(focused);
+        let width = (style.width() * target.scale).round().max(1.) / target.scale;
+        let expansion = match (style.below(), style.placement()) {
+            (true, _) | (_, Placement::Outside) => width,
+            (_, Placement::Center) => width / 2.,
+            (_, Placement::Inside) => 0.,
+        };
+        let t = target.frame;
+        let outline = inset(t, -expansion);
+        let half = t.size.width.min(t.size.height) / 2.;
+        let target_radius = style.radius().or(target.radius).unwrap_or(10.).min(half);
+        // Continuous-corner approximation shared by cached and vector paths.
+        let extent = (target_radius * 1.5).min(half);
+        let radius = if extent == 0. { 0. } else { extent + expansion };
+        let look = Look {
+            paint,
+            background: if style.below() { style.background() } else { 0 },
+            below: style.below(),
+            width,
+            radius,
+            target_radius,
+        };
+        (look, outline)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -115,33 +152,7 @@ impl Border {
         if !style.hidpi() {
             target.scale = 1.;
         }
-        let paint = style.paint(focused);
-        let width = (style.width() * target.scale).round().max(1.) / target.scale;
-        let expansion = match (style.below(), style.placement()) {
-            (true, _) | (_, Placement::Outside) => width,
-            (_, Placement::Center) => width / 2.,
-            (_, Placement::Inside) => 0.,
-        };
-        let t = target.frame;
-        let outline = rect(
-            t.origin.x - expansion,
-            t.origin.y - expansion,
-            t.size.width + 2. * expansion,
-            t.size.height + 2. * expansion,
-        );
-        let half = t.size.width.min(t.size.height) / 2.;
-        let target_radius = style.radius().or(target.radius).unwrap_or(10.).min(half);
-        // Continuous-corner approximation shared by cached and vector paths.
-        let extent = (target_radius * 1.5).min(half);
-        let radius = if extent == 0. { 0. } else { extent + expansion };
-        let look = Look {
-            paint,
-            background: if style.below() { style.background() } else { 0 },
-            below: style.below(),
-            width,
-            radius,
-            target_radius,
-        };
+        let (look, outline) = Look::for_window(target, style, focused);
         let old = self.applied;
         if old.is_some_and(|p| p.target == target && p.look == look) {
             if reorder {
@@ -156,13 +167,13 @@ impl Border {
             return Ok(());
         }
 
-        let frame = exterior(outline, paint.padding(), target.scale);
+        let frame = exterior(outline, look.paint.padding(), target.scale);
         let size_changed = old.is_none_or(|p| p.frame.size != frame.size);
         let scale_changed = old.is_none_or(|p| p.target.scale != target.scale);
         let space_changed =
             old.is_none_or(|p| (p.target.space, p.target.sticky) != (target.space, target.sticky));
         let appearance =
-            old.is_none_or(|p| (p.look.paint, p.look.background) != (paint, look.background));
+            old.is_none_or(|p| (p.look.paint, p.look.background) != (look.paint, look.background));
         let ring = local(frame, outline);
         let layer_changes = size_changed
             || scale_changed
@@ -202,7 +213,7 @@ impl Border {
             layers.set_scale(target.scale)?;
         }
         if appearance {
-            layers.paint(paint, look.background);
+            layers.paint(look.paint, look.background);
         }
         if layer_changes {
             layers.root.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
@@ -213,8 +224,8 @@ impl Border {
         let window = &layers.window;
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
         let order = stack_changed || reorder || space_changed;
-        let fast_moved = moved && !layer_changes && !order
-            && skylight::move_overlay(window.id(), frame.origin);
+        let fast_moved =
+            moved && !layer_changes && !order && skylight::move_overlay(window.id(), frame.origin);
         if !fast_moved && (size_changed || moved || order) {
             let tx = update.windows()?;
             if size_changed {

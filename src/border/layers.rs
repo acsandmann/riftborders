@@ -9,7 +9,7 @@ use objc2_quartz_core::{
 };
 
 use super::slices::{Key, ring_path};
-use super::{Look, Target, local, rect};
+use super::{Look, Target, inset, local, rect};
 use crate::Result;
 use crate::config::Paint;
 use crate::skylight::OwnWindow;
@@ -117,12 +117,7 @@ impl Layers {
             Paint::Gradient { .. } => 0xffffffff,
             _ => unreachable!("paint must be resolved"),
         };
-        let ring = rect(
-            ring.origin.x - pad,
-            ring.origin.y - pad,
-            ring.size.width + 2. * pad,
-            ring.size.height + 2. * pad,
-        );
+        let ring = inset(ring, -pad);
         self.ring.setFrame(ring);
         let key = Key::new(ring.size, look.width, look.radius, target.scale, color, pad);
         if self.texture != key {

@@ -4,13 +4,13 @@ use std::collections::VecDeque;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CFRetained, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-    CGMutablePath,
+    CGAffineTransformMake, CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace,
+    CGContext, CGImage, CGMutablePath,
 };
 use objc2_quartz_core::CALayer;
 
 use super::layers::cg_color;
-use super::rect;
+use super::{inset, rect};
 
 // One contour definition for both raster and vector rendering. Two cubics per
 // corner give a smooth, zero-curvature transition into the straight edges.
@@ -27,23 +27,15 @@ fn contour(path: &CGMutablePath, r: CGRect, extent: f64) {
         }
         // Rotate the same top-right corner into each quadrant.
         CGMutablePath::move_to_point(p, m, x + d, y);
-        for (ox, oy, ux, uy, vx, vy) in [
-            (x + w, y, -1., 0., 0., 1.),
-            (x + w, y + h, 0., -1., -1., 0.),
-            (x, y + h, 1., 0., 0., -1.),
-            (x, y, 0., 1., 1., 0.),
+        for transform in [
+            CGAffineTransformMake(-d, 0., 0., d, x + w, y),
+            CGAffineTransformMake(0., -d, -d, 0., x + w, y + h),
+            CGAffineTransformMake(d, 0., 0., -d, x, y + h),
+            CGAffineTransformMake(0., d, d, 0., x, y),
         ] {
-            let at = |a: f64, b: f64| (ox + d * (a * ux + b * vx), oy + d * (a * uy + b * vy));
-            let (ax, ay) = at(1., 0.);
-            CGMutablePath::add_line_to_point(p, m, ax, ay);
-            let (a, b) = at(0.65, 0.);
-            let (c, e) = at(0.32, 0.);
-            let (f, g) = at(0.16, 0.16);
-            CGMutablePath::add_curve_to_point(p, m, a, b, c, e, f, g);
-            let (a, b) = at(0., 0.32);
-            let (c, e) = at(0., 0.65);
-            let (f, g) = at(0., 1.);
-            CGMutablePath::add_curve_to_point(p, m, a, b, c, e, f, g);
+            CGMutablePath::add_line_to_point(p, &transform, 1., 0.);
+            CGMutablePath::add_curve_to_point(p, &transform, 0.65, 0., 0.32, 0., 0.16, 0.16);
+            CGMutablePath::add_curve_to_point(p, &transform, 0., 0.32, 0., 0.65, 0., 1.);
         }
         CGMutablePath::close_subpath(p);
     }
@@ -56,19 +48,10 @@ pub(super) fn ring_path(
     pad: f64,
 ) -> CFRetained<CGMutablePath> {
     let path = CGMutablePath::new();
-    let outer = rect(pad, pad, size.width - 2. * pad, size.height - 2. * pad);
+    let outer = inset(rect(0., 0., size.width, size.height), pad);
     contour(&path, outer, extent);
     if outer.size.width > 2. * width && outer.size.height > 2. * width {
-        contour(
-            &path,
-            rect(
-                pad + width,
-                pad + width,
-                outer.size.width - 2. * width,
-                outer.size.height - 2. * width,
-            ),
-            (extent - width).max(0.),
-        );
+        contour(&path, inset(outer, width), extent - width);
     }
     path
 }
@@ -153,21 +136,14 @@ impl Key {
         let color = cg_color(self.color);
         if self.pad > 0. {
             // Bake a static halo into the template, clipped out of the content.
-            let inner = self.pad + self.width;
-            if size.width > 2. * inner && size.height > 2. * inner {
+            let bounds = rect(0., 0., size.width, size.height);
+            let inner = inset(bounds, self.pad + self.width);
+            if !inner.is_empty() {
                 let clip = CGMutablePath::new();
                 unsafe {
-                    CGMutablePath::add_rect(
-                        Some(&clip),
-                        std::ptr::null(),
-                        rect(0., 0., size.width, size.height),
-                    );
+                    CGMutablePath::add_rect(Some(&clip), std::ptr::null(), bounds);
                 }
-                contour(
-                    &clip,
-                    rect(inner, inner, size.width - 2. * inner, size.height - 2. * inner),
-                    (self.extent - self.width).max(0.),
-                );
+                contour(&clip, inner, self.extent - self.width);
                 CGContext::add_path(Some(&context), Some(&clip));
                 CGContext::eo_clip(Some(&context));
             }

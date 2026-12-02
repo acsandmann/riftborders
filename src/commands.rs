@@ -1,4 +1,5 @@
-pub mod source;
+pub const COMMAND: u32 = 1 << 18;
+pub const STOP: u32 = 1 << 19;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -114,7 +115,7 @@ pub fn send(path: &Path, message: &str, wait: bool) -> Result<Option<String>> {
 }
 
 pub struct Commands {
-    socket: UnixDatagram,
+    pub(crate) socket: UnixDatagram,
     path: SocketPath,
 }
 impl Commands {
@@ -123,8 +124,6 @@ impl Commands {
         socket.set_nonblocking(true)?;
         Ok(Self { socket, path })
     }
-
-    pub fn fd(&self) -> i32 { self.socket.as_raw_fd() }
 
     pub fn serve(&self, command: impl FnOnce(&str) -> Result<String>) {
         let mut bytes = [0; LIMIT + 1];

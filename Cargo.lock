@@ -313,7 +313,9 @@ dependencies = [
 name = "riftborders"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "cgs",
+ "dispatch2",
  "libc",
  "objc2",
  "objc2-app-kit",

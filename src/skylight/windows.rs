@@ -1,19 +1,16 @@
-use std::ptr::NonNull;
-
 use objc2_core_graphics::*;
 
 use super::displays::{display_for, with_displays};
 use super::ffi::*;
 use super::focus::app_allowed;
-use super::{Target, is_own, owned};
+use super::{Target, is_own};
 
 fn window_array(id: u32) -> CFRetained<CFArray<CFNumber>> {
     CFArray::from_retained_objects(&[CFNumber::new_i32(id as i32)])
 }
 
 fn memberships(windows: &CFArray<CFNumber>) -> Option<CFRetained<CFArray<CFNumber>>> {
-    let ptr = NonNull::new(unsafe { SLSCopySpacesForWindows(*G_CONNECTION, 7, windows) })?;
-    Some(unsafe { CFRetained::from_raw(ptr) })
+    unsafe { SLSCopySpacesForWindows(*G_CONNECTION, 7, windows) }
 }
 
 pub fn move_to_space(id: u32, space: u64) -> crate::Result<()> {
@@ -43,7 +40,7 @@ impl Spaces {
 pub fn visible_spaces() -> Option<Spaces> {
     let cid = *G_CONNECTION;
     let mut result = Spaces::default();
-    let Some(displays) = NonNull::new(unsafe { SLSCopyManagedDisplaySpaces(cid) }) else {
+    let Some(displays) = (unsafe { SLSCopyManagedDisplaySpaces(cid) }) else {
         if with_displays(|d| d.len()) != 1 {
             return None;
         }
@@ -57,7 +54,6 @@ pub fn visible_spaces() -> Option<Spaces> {
         }
         return Some(result);
     };
-    let displays = unsafe { CFRetained::from_raw(displays) };
     let current = CFString::from_static_str("Current Space");
     let id_key = CFString::from_static_str("ManagedSpaceID");
     let name_key = CFString::from_static_str("Display Identifier");
@@ -92,8 +88,7 @@ pub fn visible_spaces() -> Option<Spaces> {
     }
     with_displays(|displays| {
         for &(bounds, _) in displays {
-            let name = NonNull::new(unsafe { CGSCopyBestManagedDisplayForRect(cid, bounds) })
-                .map(|p| unsafe { CFRetained::from_raw(p) });
+            let name = unsafe { CGSCopyBestManagedDisplayForRect(cid, bounds) };
             if let Some((_, id)) = named.iter().find(|(n, _)| name.as_ref() == Some(n)) {
                 result.displays.push((bounds, *id));
             }
@@ -106,12 +101,8 @@ pub(super) fn query_ids(ids: impl IntoIterator<Item = u32>) -> Option<CFRetained
     let ids: Vec<_> = ids.into_iter().map(|id| CFNumber::new_i32(id as i32)).collect();
     let array = CFArray::from_retained_objects(&ids);
     unsafe {
-        let query = owned(SLSWindowQueryWindows(
-            *G_CONNECTION,
-            (&*array as *const CFArray<CFNumber>).cast(),
-            2,
-        ))?;
-        let iter = owned(SLSWindowQueryResultCopyWindows(&*query))?;
+        let query = SLSWindowQueryWindows(*G_CONNECTION, &array, 2)?;
+        let iter = SLSWindowQueryResultCopyWindows(&*query)?;
         (SLSWindowIteratorGetCount(&*iter) >= 0).then_some(iter)
     }
 }
@@ -133,18 +124,6 @@ fn eligible(tags: u64, attributes: u64) -> bool {
         && (attributes & 2 != 0 || tags & (1 << 58) != 0)
 }
 
-pub(super) fn plausible(iter: &CFType, id: u32) -> bool {
-    unsafe {
-        id != 0
-            && !is_own(id)
-            && SLSWindowIteratorGetParentID(iter) == 0
-            && eligible(
-                SLSWindowIteratorGetTags(iter),
-                SLSWindowIteratorGetAttributes(iter),
-            )
-    }
-}
-
 fn valid_frame(frame: CGRect) -> bool {
     [
         frame.origin.x,
@@ -158,81 +137,146 @@ fn valid_frame(frame: CGRect) -> bool {
         && frame.size.height > 1.
 }
 
-pub(super) type Geometry = (u32, CGRect, CGRect, f64);
-
-// None means a failed observation; Some(None) means definitively ineligible.
-pub(super) fn candidate(iter: &CFType, id: u32, plausible: bool) -> Option<Option<Geometry>> {
-    if !plausible {
-        return Some(None);
-    }
-    unsafe {
-        let frame = SLSWindowIteratorGetBounds(iter);
-        if !valid_frame(frame) {
-            return Some(None);
-        }
-        let Some((display, scale)) = display_for(frame) else {
-            return Some(None);
-        };
-        let mut ordered = 0;
-        if SLSWindowIsOrderedIn(*G_CONNECTION, id, &mut ordered) != 0 {
-            return None;
-        }
-        if ordered == 0 {
-            return Some(None);
-        }
-        let mut alpha = 1.;
-        let transparent = SLSGetWindowAlpha(*G_CONNECTION, id, &mut alpha) == 0 && alpha <= 0.;
-        Some((!transparent).then_some((id, frame, display, scale)))
-    }
+pub(super) struct Geometry {
+    frame: CGRect,
+    display: CGRect,
+    scale: f64,
 }
 
-pub(super) fn classify(
-    iter: &CFType,
+// SkyLight reuses the iterator storage on each advance. A Window is only valid
+// for the duration of the visit.
+pub(super) struct Window<'a> {
+    iter: &'a CFType,
     index: isize,
-    spaces: &Spaces,
-    owner: Option<i32>,
-    known: Option<Target>,
-    geometry: Option<Option<Geometry>>,
-) -> Option<Option<Target>> {
-    let Some((id, frame, display, scale)) = geometry? else {
-        return Some(None);
-    };
-    unsafe {
-        let owner = owner.or_else(|| owner_of(id))?;
-        if super::own_connection(owner) {
+    pub id: u32,
+}
+
+pub(super) fn visit_windows(
+    iter: &CFType,
+    mut visit: impl FnMut(Window) -> Option<()>,
+) -> Option<()> {
+    let count = unsafe { SLSWindowIteratorGetCount(iter) };
+    if count < 0 {
+        return None;
+    }
+    for index in 0..count {
+        if !unsafe { SLSWindowIteratorAdvance(iter) } {
+            return None;
+        }
+        let id = unsafe { SLSWindowIteratorGetWindowID(iter) };
+        visit(Window {
+            iter,
+            index: index as isize,
+            id,
+        })?;
+    }
+    Some(())
+}
+
+impl Window<'_> {
+    pub fn plausible(&self) -> bool {
+        let Self { iter, id, .. } = *self;
+        unsafe {
+            id != 0
+                && !is_own(id)
+                && SLSWindowIteratorGetParentID(iter) == 0
+                && eligible(
+                    SLSWindowIteratorGetTags(iter),
+                    SLSWindowIteratorGetAttributes(iter),
+                )
+        }
+    }
+
+    pub fn trace_candidate(&self, visible: Option<bool>) {
+        unsafe {
+            eprintln!(
+                "focus wid={} tags={:#x} attrs={:#x} level={} candidate={visible:?}",
+                self.id,
+                SLSWindowIteratorGetTags(self.iter),
+                SLSWindowIteratorGetAttributes(self.iter),
+                SLSWindowIteratorGetLevel(self.iter)
+            );
+        }
+    }
+
+    // None means a failed observation; Some(None) means definitively ineligible.
+    pub fn geometry(&self, plausible: bool) -> Option<Option<Geometry>> {
+        if !plausible {
             return Some(None);
         }
-        let sticky = SLSWindowIteratorGetTags(iter) & (1 << 11) != 0;
-        let memberships = memberships(&window_array(id))?;
-        let candidates = || {
-            memberships
-                .iter()
-                .filter_map(|n| n.as_i64())
-                .map(|n| n as u64)
-                .filter(|s| spaces.ids.contains(s))
-        };
-        let preferred = sticky.then(|| spaces.for_display(display)).flatten();
-        let Some(space) = preferred
-            .filter(|p| candidates().any(|s| s == *p))
-            .or_else(|| candidates().next())
-        else {
+        unsafe {
+            let id = self.id;
+            let frame = SLSWindowIteratorGetBounds(self.iter);
+            if !valid_frame(frame) {
+                return Some(None);
+            }
+            let Some((display, scale)) = display_for(frame) else {
+                return Some(None);
+            };
+            let mut ordered = 0;
+            if SLSWindowIsOrderedIn(*G_CONNECTION, id, &mut ordered) != 0 {
+                return None;
+            }
+            if ordered == 0 {
+                return Some(None);
+            }
+            let mut alpha = 1.;
+            let transparent = SLSGetWindowAlpha(*G_CONNECTION, id, &mut alpha) == 0 && alpha <= 0.;
+            Some((!transparent).then_some(Geometry { frame, display, scale }))
+        }
+    }
+
+    pub fn target(
+        &self,
+        spaces: &Spaces,
+        owner: Option<i32>,
+        known: Option<Target>,
+        geometry: Option<Option<Geometry>>,
+    ) -> Option<Option<Target>> {
+        let Self { iter, index, id } = *self;
+        let Some(Geometry { frame, display, scale }) = geometry? else {
             return Some(None);
         };
-        let radius = known
-            .filter(|t| t.id == id && t.owner == owner && t.space == space)
-            .and_then(|t| t.radius)
-            .or_else(|| corner_radius(iter, index));
-        Some(Some(Target {
-            id,
-            owner,
-            frame,
-            sticky,
-            space,
-            scale,
-            radius,
-            level: SLSWindowIteratorGetLevel(iter),
-            sublevel: SLSGetWindowSubLevel(*G_CONNECTION, id),
-        }))
+        unsafe {
+            let owner = owner.or_else(|| owner_of(id))?;
+            if super::own_connection(owner) {
+                return Some(None);
+            }
+            let sticky = SLSWindowIteratorGetTags(iter) & (1 << 11) != 0;
+            let memberships = memberships(&window_array(id))?;
+            let candidates = || {
+                memberships
+                    .iter()
+                    .filter_map(|n| n.as_i64())
+                    .map(|n| n as u64)
+                    .filter(|s| spaces.ids.contains(s))
+            };
+            let preferred = sticky.then(|| spaces.for_display(display)).flatten();
+            let Some(space) = preferred
+                .filter(|p| candidates().any(|s| s == *p))
+                .or_else(|| candidates().next())
+            else {
+                return Some(None);
+            };
+            let radius = known
+                .filter(|t| t.id == id && t.owner == owner && t.space == space)
+                .and_then(|t| t.radius)
+                .or_else(|| {
+                    let radius = rb_corner_radius(iter, index);
+                    (radius >= 0.).then_some(radius)
+                });
+            Some(Some(Target {
+                id,
+                owner,
+                frame,
+                sticky,
+                space,
+                scale,
+                radius,
+                level: SLSWindowIteratorGetLevel(iter),
+                sublevel: SLSGetWindowSubLevel(*G_CONNECTION, id),
+            }))
+        }
     }
 }
 
@@ -259,30 +303,22 @@ pub fn visible_windows(
     let filters = config.filters_apps();
     let mut apps = std::collections::HashMap::new();
     let mut targets = Vec::new();
-    unsafe {
-        for index in 0..SLSWindowIteratorGetCount(&*iter) {
-            if !SLSWindowIteratorAdvance(&*iter) {
-                return None;
-            }
-            let id = SLSWindowIteratorGetWindowID(&*iter);
-            let geometry = candidate(&iter, id, plausible(&iter, id));
-            let target = match classify(&iter, index as isize, spaces, None, None, geometry) {
-                Some(target) => target,
-                None if window_exists(id) == Some(false) => {
-                    continue;
-                }
-                None => return None,
-            };
-            if let Some(target) = target
-                && (!filters
+    visit_windows(&iter, |window| {
+        let geometry = window.geometry(window.plausible());
+        match window.target(spaces, None, None, geometry) {
+            Some(Some(target))
+                if !filters
                     || *apps
                         .entry(target.owner)
-                        .or_insert_with(|| app_allowed(config, target.owner)))
+                        .or_insert_with(|| app_allowed(config, target.owner)) =>
             {
-                targets.push(target);
+                targets.push(target)
             }
+            None if window_exists(window.id) != Some(false) => return None,
+            _ => {}
         }
-    }
+        Some(())
+    })?;
     Some(targets)
 }
 
@@ -313,34 +349,6 @@ pub fn refresh_geometry(target: &mut Target, spaces: &Spaces) -> bool {
 pub(super) fn window_bounds(id: u32) -> Option<CGRect> {
     let mut frame = CGRect::ZERO;
     (unsafe { SLSGetWindowBounds(*G_CONNECTION, id, &mut frame) } == 0).then_some(frame)
-}
-
-// macOS 27 private API: (iterator, index) -> retained array of radii.
-fn corner_radius(iter: &CFType, index: isize) -> Option<f64> {
-    type Get = unsafe extern "C" fn(*const CFType, isize) -> *mut CFArray<CFType>;
-    static GET: std::sync::OnceLock<Option<Get>> = std::sync::OnceLock::new();
-    let get = GET
-        .get_or_init(|| unsafe {
-            let p = libc::dlsym(
-                libc::RTLD_DEFAULT,
-                c"SLSWindowIteratorGetResolvedCornerRadii".as_ptr(),
-            );
-            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, Get>(p))
-        })
-        .as_ref()?;
-    let values = unsafe { CFRetained::from_raw(NonNull::new(get(iter, index))?) };
-    if !matches!(values.len(), 1 | 4) {
-        return None;
-    }
-    let mut radius: Option<f64> = None;
-    for value in values.iter() {
-        let n = value.downcast::<CFNumber>().ok()?.as_f64()?;
-        if !(0. ..=500.).contains(&n) || radius.is_some_and(|r| (r - n).abs() > 0.01) {
-            return None;
-        }
-        radius = Some(n);
-    }
-    radius
 }
 
 #[cfg(test)]

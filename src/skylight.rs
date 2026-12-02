@@ -6,48 +6,15 @@ mod mission_control;
 pub mod system;
 mod windows;
 
-use std::ptr::NonNull;
-
 pub use displays::{invalidate_displays, maximized, work_areas};
 pub use events::*;
 pub use focus::{Focus, ax_trusted, focused};
 pub use mission_control::MissionControl;
-use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect};
 pub use windows::*;
 
 pub fn move_overlay(id: u32, origin: CGPoint) -> bool {
-    use std::sync::OnceLock;
-
-    // This SkyLight entry point sends integer point coordinates to WindowServer
-    // directly and avoids an AppKit WMBridge transaction for each position change.
-    if (origin.x as i32) as f64 != origin.x || (origin.y as i32) as f64 != origin.y {
-        return false;
-    }
-    type Seed = unsafe extern "C" fn() -> u32;
-    type Move = unsafe extern "C" fn(i32, u32, *const CGPoint, u32) -> i32;
-    static API: OnceLock<Option<(Seed, Move)>> = OnceLock::new();
-    let Some((seed, move_window)) = API.get_or_init(|| unsafe {
-        let seed = libc::dlsym(libc::RTLD_DEFAULT, c"SLSDisplayChangedSeed".as_ptr());
-        let move_window = libc::dlsym(
-            libc::RTLD_DEFAULT,
-            c"SLSMoveWindowOnMatchingDisplayChangedSeed".as_ptr(),
-        );
-        if seed.is_null() || move_window.is_null() {
-            return None;
-        }
-        Some((
-            std::mem::transmute::<*mut std::ffi::c_void, Seed>(seed),
-            std::mem::transmute::<*mut std::ffi::c_void, Move>(move_window),
-        ))
-    }) else {
-        return false;
-    };
-    unsafe {
-        let display_seed = seed();
-        display_seed != 0
-            && move_window(*ffi::G_CONNECTION, id, &origin, display_seed) == 0
-            && seed() == display_seed
-    }
+    unsafe { ffi::rb_move_overlay(*ffi::G_CONNECTION, id, origin) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,9 +28,6 @@ pub struct Target {
     pub radius: Option<f64>,
     pub level: i32,
     pub sublevel: i32,
-}
-unsafe fn owned(p: *mut CFType) -> Option<CFRetained<CFType>> {
-    NonNull::new(p).map(|p| unsafe { CFRetained::from_raw(p) })
 }
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};

@@ -1,14 +1,8 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use objc2_core_foundation::{CFRunLoop, CFRunLoopSource};
-use objc2_core_graphics::{
-    CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback,
-    CGDisplayRemoveReconfigurationCallback, CGError,
-};
-
 use super::ffi::*;
-use super::{is_own, owned};
+use super::is_own;
 
 pub const GEOMETRY: u32 = 1;
 pub const FOCUS: u32 = 2;
@@ -29,12 +23,10 @@ pub const REMOVED: u32 = 1 << 17;
 struct Pending {
     dirty: u32,
     windows: Vec<(u32, u32)>,
-    wake: Option<(usize, usize)>,
 }
 static PENDING: std::sync::Mutex<Pending> = std::sync::Mutex::new(Pending {
     dirty: FOCUS | OVERVIEW | RESCAN,
     windows: Vec::new(),
-    wake: None,
 });
 
 pub fn take_pending(windows: &mut Vec<(u32, u32)>) -> u32 {
@@ -60,24 +52,15 @@ fn enqueue(bits: u32, window: Option<(u32, u32)>) {
             pending.dirty |= FOCUS | OVERVIEW | RESCAN | ORDER;
         }
     }
-    if wake && let Some((source, runloop)) = pending.wake {
-        unsafe {
-            (*(source as *const CFRunLoopSource)).signal();
-            (*(runloop as *const CFRunLoop)).wake_up();
-        }
+    // A native callback can run inside a Mach-port drain. Post a main-queue
+    // source so the outer event pump always returns to process this batch.
+    if wake {
+        dispatch2::DispatchQueue::main().exec_async(|| {});
     }
 }
 
 pub fn request(bits: u32) { enqueue(bits, None); }
 
-// Global 1325/1326 observe WindowManager backdrops; connection-local
-// subscriptions miss them. 1508/1401 report application focus and active Space.
-// Local WM events 1334/1335 alone miss ordinary application focus changes.
-// Generic window updates (723) also fire during movement. Focus is tracked
-// through front-application, ordering, and window lifecycle notifications.
-const EVENTS: &[u32] = &[
-    102, 103, 804, 806, 807, 808, 811, 815, 816, 1322, 1325, 1326, 1329, 1334, 1335, 1401, 1508,
-];
 fn event_window(event: u32, bytes: &[u8]) -> Option<u32> {
     let offset = match event {
         804..=816 | 1322 => 0,
@@ -88,11 +71,8 @@ fn event_window(event: u32, bytes: &[u8]) -> Option<u32> {
         bytes.get(offset..offset + 4)?.try_into().ok()?,
     ))
 }
-// Keep both callback ABIs; the actual event handler does not depend on the connection.
-extern "C" fn callback(event: u32, data: *mut c_void, len: usize, ctx: *mut c_void, _cid: i32) {
-    global_callback(event, data, len, ctx);
-}
-extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, _ctx: *mut c_void) {
+#[unsafe(no_mangle)]
+extern "C" fn rb_sky_event(event: u32, data: *mut c_void, len: usize) {
     let bytes = if data.is_null() {
         &[][..]
     } else {
@@ -140,23 +120,11 @@ extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, _ctx: *
     }
 }
 
-unsafe extern "C-unwind" fn display_changed(
-    _: u32,
-    _: CGDisplayChangeSummaryFlags,
-    _: *mut c_void,
-) {
+#[unsafe(no_mangle)]
+extern "C" fn rb_display_changed() {
     // A position-only move queued with the previous display seed may be discarded.
     request(FOCUS | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN);
 }
-
-pub fn install_wake(source: &CFRunLoopSource, runloop: &CFRunLoop) {
-    PENDING.lock().unwrap().wake = Some((
-        source as *const CFRunLoopSource as usize,
-        runloop as *const CFRunLoop as usize,
-    ));
-}
-
-pub fn clear_wake() { PENDING.lock().unwrap().wake = None; }
 
 #[cfg(test)]
 mod tests {
@@ -175,138 +143,37 @@ mod tests {
     }
 }
 
-unsafe extern "C-unwind" fn drain_events(
-    _: *mut objc2_core_foundation::CFMachPort,
-    _: *mut c_void,
-    _: isize,
-    _: *mut c_void,
-) {
-    // Dequeuing native events also delivers connection notification callbacks.
-    while unsafe { owned(SLEventCreateNextEvent(*G_CONNECTION)) }.is_some() {}
-}
-pub struct EventPort(objc2_core_foundation::CFRetained<objc2_core_foundation::CFMachPort>);
-impl EventPort {
-    pub fn new(runloop: &CFRunLoop) -> crate::Result<Self> {
-        use objc2_core_foundation::*;
-        let mut port = 0;
-        if unsafe { SLSGetEventPort(*G_CONNECTION, &mut port) } != 0 {
-            return Err("SkyLight event port unavailable".into());
-        }
-        let mut context = CFMachPortContext {
-            version: 0,
-            info: std::ptr::null_mut(),
-            retain: None,
-            release: None,
-            copyDescription: None,
-        };
-        let mut free = 0;
-        let port = unsafe {
-            CFMachPort::with_port(None, port, Some(drain_events), &mut context, &mut free)
-        }
-        .ok_or("cannot wrap SkyLight event port")?;
-        let source =
-            CFMachPort::new_run_loop_source(None, Some(&port), 0).ok_or("SkyLight event source")?;
-        unsafe {
-            runloop.add_source(Some(&source), kCFRunLoopCommonModes);
-        }
-        Ok(Self(port))
-    }
-}
-impl Drop for EventPort {
-    fn drop(&mut self) { self.0.invalidate(); }
-}
-
-fn subscription(event: u32, register: bool) -> i32 {
-    unsafe {
-        if matches!(event, 1322 | 1325 | 1326 | 1401 | 1508) {
-            let call = if register {
-                SLSRegisterNotifyProc
-            } else {
-                SLSRemoveNotifyProc
-            };
-            call(global_callback, event, std::ptr::null_mut())
-        } else {
-            let call = if register {
-                SLSRegisterConnectionNotifyProc
-            } else {
-                SLSRemoveConnectionNotifyProc
-            };
-            call(*G_CONNECTION, callback, event, std::ptr::null_mut())
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Notifications {
-    registered: u32,
-    display: bool,
+    pub capabilities: u32,
     tracked: Vec<u32>,
 }
 impl Notifications {
-    pub fn new() -> crate::Result<Self> {
-        let mut guard = Self::default();
-        for (index, &event) in EVENTS.iter().enumerate() {
-            let status = subscription(event, true);
-            if status == 0 {
-                guard.registered |= 1 << index;
-            } else if matches!(
-                event,
-                804 | 806 | 807 | 808 | 815 | 816 | 1325 | 1326 | 1401 | 1508
-            ) {
-                return Err(format!("required notification {event} unavailable ({status})").into());
-            }
-        }
-        // Never suppress sleep without the matching wake notification.
-        if guard.registered & 3 != 3 {
-            for (i, &event) in EVENTS[..2].iter().enumerate() {
-                if guard.registered & (1 << i) != 0 {
-                    subscription(event, false);
-                }
-            }
-            guard.registered &= !3;
-        }
-        if unsafe {
-            CGDisplayRegisterReconfigurationCallback(Some(display_changed), std::ptr::null_mut())
-        } != CGError::Success
-        {
-            return Err("display callback registration failed".into());
-        }
-        guard.display = true;
-        Ok(guard)
-    }
-
-    pub fn capabilities(&self) -> u32 { self.registered }
-
     pub fn tracks(&self, id: u32) -> bool { self.tracked.binary_search(&id).is_ok() }
 
-    pub fn track(&mut self, id: u32, windows: &mut Vec<u32>) -> crate::Result<()> {
-        TRACKED.store(id, Ordering::Release);
+    pub fn track(
+        &mut self,
+        focus: Option<u32>,
+        ids: impl Iterator<Item = u32>,
+        windows: &mut Vec<u32>,
+    ) -> bool {
+        TRACKED.store(focus.unwrap_or(0), Ordering::Release);
+        windows.clear();
+        if focus.is_some() {
+            let mut seen = std::collections::HashSet::new();
+            windows.extend(ids.filter(|&id| id != 0 && seen.insert(id)).take(1024));
+        }
         windows.sort_unstable();
         if self.tracked == *windows {
-            return Ok(());
+            return true;
         }
         let status = unsafe {
             SLSRequestNotificationsForWindows(*G_CONNECTION, windows.as_ptr(), windows.len() as i32)
         };
         if status != 0 {
-            return Err(format!("window subscription: {status}").into());
+            return false;
         }
         std::mem::swap(&mut self.tracked, windows);
-        Ok(())
-    }
-}
-impl Drop for Notifications {
-    fn drop(&mut self) {
-        unsafe {
-            if self.display {
-                CGDisplayRemoveReconfigurationCallback(Some(display_changed), std::ptr::null_mut());
-            }
-            SLSRequestNotificationsForWindows(*G_CONNECTION, std::ptr::null(), 0);
-        }
-        for (i, &event) in EVENTS.iter().enumerate() {
-            if self.registered & (1 << i) != 0 {
-                subscription(event, false);
-            }
-        }
+        true
     }
 }
