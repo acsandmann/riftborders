@@ -32,6 +32,17 @@ pub struct Spaces {
     displays: Vec<(CGRect, u64)>,
 }
 impl Spaces {
+    fn record(&mut self, id: u64) -> bool {
+        if !self.visible.contains(&id) {
+            self.visible.push(id);
+        }
+        let desktop = unsafe { SLSSpaceGetType(*G_CONNECTION, id) } == 0;
+        if desktop && !self.ids.contains(&id) {
+            self.ids.push(id);
+        }
+        desktop
+    }
+
     fn for_display(&self, display: CGRect) -> Option<u64> {
         self.displays.iter().find(|(bounds, _)| *bounds == display).map(|(_, id)| *id)
     }
@@ -41,17 +52,14 @@ pub fn visible_spaces() -> Option<Spaces> {
     let cid = *G_CONNECTION;
     let mut result = Spaces::default();
     let Some(displays) = (unsafe { SLSCopyManagedDisplaySpaces(cid) }) else {
-        if with_displays(|d| d.len()) != 1 {
+        if with_displays(|displays| displays.len()) != 1 {
             return None;
         }
         let id = unsafe { CGSGetActiveSpace(cid) };
         if id == 0 {
             return None;
         }
-        result.visible.push(id);
-        if unsafe { SLSSpaceGetType(cid, id) } == 0 {
-            result.ids.push(id);
-        }
+        result.record(id);
         return Some(result);
     };
     let current = CFString::from_static_str("Current Space");
@@ -73,14 +81,8 @@ pub fn visible_spaces() -> Option<Spaces> {
             continue;
         };
         let id = id as u64;
-        if !result.visible.contains(&id) {
-            result.visible.push(id);
-        }
-        if unsafe { SLSSpaceGetType(cid, id) } != 0 {
+        if !result.record(id) {
             continue;
-        }
-        if !result.ids.contains(&id) {
-            result.ids.push(id);
         }
         if let Some(name) = display.get(&name_key).and_then(|v| v.downcast::<CFString>().ok()) {
             named.push((name, id));
@@ -261,10 +263,7 @@ impl Window<'_> {
             let radius = known
                 .filter(|t| t.id == id && t.owner == owner && t.space == space)
                 .and_then(|t| t.radius)
-                .or_else(|| {
-                    let radius = rb_corner_radius(iter, index);
-                    (radius >= 0.).then_some(radius)
-                });
+                .or_else(|| corner_radius(iter, index));
             Some(Some(Target {
                 id,
                 owner,
@@ -349,6 +348,31 @@ pub fn refresh_geometry(target: &mut Target, spaces: &Spaces) -> bool {
 pub(super) fn window_bounds(id: u32) -> Option<CGRect> {
     let mut frame = CGRect::ZERO;
     (unsafe { SLSGetWindowBounds(*G_CONNECTION, id, &mut frame) } == 0).then_some(frame)
+}
+
+// macOS 27 private API: (iterator, index) -> retained array of radii.
+fn corner_radius(iter: &CFType, index: isize) -> Option<f64> {
+    type Get = unsafe extern "C" fn(*const CFType, isize) -> Owned<CFArray<CFType>>;
+    static GET: std::sync::OnceLock<Option<Get>> = std::sync::OnceLock::new();
+    let get = GET
+        .get_or_init(|| unsafe {
+            let symbol = optional_symbol(c"SLSWindowIteratorGetResolvedCornerRadii")?;
+            Some(std::mem::transmute::<*mut c_void, Get>(symbol))
+        })
+        .as_ref()?;
+    let values = unsafe { get(iter, index)? };
+    if !matches!(values.len(), 1 | 4) {
+        return None;
+    }
+    let mut radius: Option<f64> = None;
+    for value in values.iter() {
+        let n = value.downcast::<CFNumber>().ok()?.as_f64()?;
+        if !(0. ..=500.).contains(&n) || radius.is_some_and(|r| (r - n).abs() > 0.01) {
+            return None;
+        }
+        radius = Some(n);
+    }
+    radius
 }
 
 #[cfg(test)]

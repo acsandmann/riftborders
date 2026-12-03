@@ -1,3 +1,4 @@
+pub mod source;
 pub const COMMAND: u32 = 1 << 18;
 pub const STOP: u32 = 1 << 19;
 use std::fs::{self, File, OpenOptions};

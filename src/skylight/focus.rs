@@ -7,10 +7,34 @@ use super::{TRACE, Target, connection_pid};
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
-
+    fn AXUIElementCreateApplication(pid: i32) -> Owned;
+    fn AXUIElementCopyAttributeValue(app: &CFType, attr: &CFString, value: &mut Owned) -> i32;
+    fn AXUIElementSetMessagingTimeout(app: &CFType, seconds: f32) -> i32;
+    fn _AXUIElementGetWindow(window: &CFType, id: *mut u32) -> i32;
 }
 
 pub fn ax_trusted() -> bool { unsafe { AXIsProcessTrusted() } }
+
+fn ax_window(owner: i32) -> Option<u32> {
+    unsafe {
+        let app = AXUIElementCreateApplication(connection_pid(owner)?)?;
+        if AXUIElementSetMessagingTimeout(&app, 0.025) != 0 {
+            return None;
+        }
+        let mut value = None;
+        if AXUIElementCopyAttributeValue(
+            &app,
+            &CFString::from_static_str("AXFocusedWindow"),
+            &mut value,
+        ) != 0
+        {
+            return None;
+        }
+        let value = value?;
+        let mut id = 0;
+        (_AXUIElementGetWindow(&value, &mut id) == 0).then_some(id)
+    }
+}
 
 pub(super) fn app_allowed(config: &crate::Config, owner: i32) -> bool {
     if !config.filters_apps() {
@@ -68,14 +92,19 @@ pub fn focused(
         if super::own_connection(owner) {
             return Some((Focus::default(), None));
         }
-        let ax = config
-            .ax_focus
-            .then(|| connection_pid(owner))
-            .flatten()
-            .map(|pid| rb_ax_focused_window(pid))
-            .filter(|&id| id != 0);
-        let spaces = &visible_spaces.visible;
-        let iter = rb_copy_app_windows(cid, owner, spaces.as_ptr(), spaces.len())?;
+        let ax = config.ax_focus.then(|| ax_window(owner)).flatten().filter(|&id| id != 0);
+        let spaces: Vec<_> =
+            visible_spaces.visible.iter().map(|&id| CFNumber::new_i64(id as i64)).collect();
+        let spaces = CFArray::from_retained_objects(&spaces);
+        let keys = [
+            SLSWindowQueryKeyOwner,
+            SLSWindowQueryKeySpaces,
+            SLSWindowQueryKeyWorkspaceWindowListOptions,
+        ];
+        let values: [&CFType; 3] = [&*CFNumber::new_i32(owner), &*spaces, &*CFNumber::new_i32(2)];
+        let query = SLSWindowQueryCreate(&CFDictionary::from_slices(&keys, &values))?;
+        let result = SLSWindowQueryRun(cid, &query, 2)?;
+        let iter = SLSWindowQueryResultCopyWindows(&*result)?;
         let trace = TRACE.load(Ordering::Relaxed);
         if trace {
             let count = SLSWindowIteratorGetCount(&*iter);

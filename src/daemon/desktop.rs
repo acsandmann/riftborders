@@ -12,7 +12,13 @@ impl State {
         self.apply_window_events(batch, inactive, drawable);
         let snapshot = self.update_overview(batch);
         if drawable && scope_ok && !self.spaces.visible.is_empty() {
-            self.refresh_inventory(batch, inactive, snapshot.as_deref(), old);
+            self.refresh_inventory(batch, inactive, snapshot.as_deref());
+            if batch.has(FOCUS | RESCAN | ORDER) {
+                batch.failed |= !self.refresh_focus(old);
+                if !batch.has(DEFERRED) {
+                    self.schedule(FOCUS);
+                }
+            }
         }
         if !inactive {
             self.targets
@@ -53,46 +59,36 @@ impl State {
         snapshot
     }
 
-    fn refresh_inventory(
-        &mut self,
-        batch: &mut Batch,
-        inactive: bool,
-        snapshot: Option<&[u32]>,
-        old: u32,
-    ) {
+    fn refresh_inventory(&mut self, batch: &mut Batch, inactive: bool, snapshot: Option<&[u32]>) {
         let full = batch.has(RESCAN) && inactive;
         if batch.has(RESCAN) && !full {
             batch.inspect.extend(self.overrides.keys().copied());
             batch.inspect.sort_unstable();
             batch.inspect.dedup();
         }
+        // Full scans replace the inventory. Incremental scans replace only
+        // the queried windows. Keep the previous inventory if the query fails.
         let ids = if full {
+            let Some(snapshot) = snapshot else { return };
             snapshot
         } else {
-            Some(batch.inspect.as_slice())
+            if batch.inspect.is_empty() {
+                return;
+            }
+            &batch.inspect
         };
-        if let Some(ids) = ids
-            && (full || !ids.is_empty())
-        {
-            if let Some(targets) = visible_windows(&self.config, &self.spaces, ids) {
-                if full {
-                    self.targets.clear();
-                } else {
-                    for id in ids {
-                        self.targets.remove(id);
-                    }
-                }
-                self.targets.extend(targets.into_iter().map(|t| (t.id, t)));
-            } else {
-                batch.failed = true;
+        let Some(targets) = visible_windows(&self.config, &self.spaces, ids) else {
+            batch.failed = true;
+            return;
+        };
+        if full {
+            self.targets.clear();
+        } else {
+            for id in ids {
+                self.targets.remove(id);
             }
         }
-        if batch.has(FOCUS | RESCAN | ORDER) {
-            batch.failed |= !self.refresh_focus(old);
-            if !batch.has(DEFERRED) {
-                self.schedule(FOCUS);
-            }
-        }
+        self.targets.extend(targets.into_iter().map(|target| (target.id, target)));
     }
 
     // Destroy/recreate pairs and Mission Control markers consume arrival order.

@@ -3,7 +3,6 @@ mod desktop;
 mod redraw;
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -43,15 +42,20 @@ impl State {
             return;
         }
 
-        let drawable = self.config.enabled
-            && !SLEEPING.load(Ordering::Acquire)
-            && !system::LOCKED.load(Ordering::Acquire);
+        let drawable = self.config.enabled && system::desktop_awake();
         let old_focus = self.focus.id;
         if !batch.geometry_only() {
             self.refresh_desktop(batch, old_focus, drawable);
-            self.plan_redraw(batch, old_focus, drawable);
+            if batch.has(INVALIDATE) || !self.config.enabled {
+                self.borders.clear();
+            }
+            if self.config.enabled {
+                self.plan_redraw(batch, old_focus, drawable);
+            }
         }
-        self.draw_borders(batch, drawable);
+        if self.config.enabled {
+            self.draw_borders(batch, drawable);
+        }
         if batch.failed && !batch.has(RETRY) {
             self.schedule(RETRY);
         }
@@ -127,10 +131,14 @@ pub(super) fn run(
         std::env::var_os("RIFTBORDERS_TRACE").is_some(),
         Ordering::Relaxed,
     );
+    let runloop = CFRunLoop::current().ok_or("no run loop")?;
+    let _events = EventPort::new(&runloop)?;
+    if !objc2_app_kit::NSApplication::load() {
+        return Err("AppKit initialization failed".into());
+    }
     let commands = Commands::new(socket)?;
-    let mut notifications = Notifications::default();
-    let _sources =
-        system::event_sources(commands.socket.as_raw_fd(), &mut notifications.capabilities)?;
+    let _watch = commands::source::Watch::new(commands.socket.try_clone()?.into());
+    let _system = system::SystemNotifications::new();
     let config_path = Config::path(home, path)?;
     let mut state = State {
         config: Config::read(&config_path, path.is_some(), options, legacy)?,
@@ -138,7 +146,7 @@ pub(super) fn run(
         explicit: path.is_some(),
         options: options.to_vec(),
         legacy,
-        notifications,
+        notifications: Notifications::new()?,
         ..State::default()
     };
     let mut batch = Batch::default();

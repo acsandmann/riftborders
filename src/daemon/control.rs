@@ -8,7 +8,7 @@ impl State {
                     "running (pid {}, focused WID {}, notifications {:#x})",
                     std::process::id(),
                     self.focus.id,
-                    self.notifications.capabilities
+                    self.notifications.capabilities()
                 ));
             }
             "config" => return Ok(format!("{:#?}", self.config)),
@@ -30,29 +30,32 @@ impl State {
                 };
                 let update = self.config.apply(message.split_terminator('\0'))?;
                 if let Some(id) = update.window {
-                    if update.style == Style::default() {
-                        return Err("apply-to requires a style option".into());
-                    }
-                    let owner = visible_windows(&self.config, &self.spaces, &[id])
-                        .and_then(|targets| targets.into_iter().find(|target| target.id == id))
-                        .map(|target| target.owner)
-                        .ok_or_else(|| {
-                            if owner_of(id).is_none() {
-                                "window no longer exists"
-                            } else {
-                                "window is unavailable or ineligible"
-                            }
-                        })?;
-                    let entry = self.overrides.entry(id).or_insert((owner, Style::default()));
-                    if entry.0 != owner {
-                        *entry = (owner, Style::default());
-                    }
-                    entry.1 = update.style.resolve(entry.1);
+                    self.apply_window_style(id, update.style)?;
                 }
             }
         }
         // Runtime global settings intentionally last until reload; window overrides last until destruction.
         request(RESCAN | FOCUS | ORDER);
         Ok(String::new())
+    }
+
+    fn apply_window_style(&mut self, id: u32, style: Style) -> Result<()> {
+        if style == Style::default() {
+            return Err("apply-to requires a style option".into());
+        }
+        let target = visible_windows(&self.config, &self.spaces, &[id])
+            .and_then(|targets| targets.into_iter().find(|target| target.id == id));
+        let Some(target) = target else {
+            return Err(if owner_of(id).is_some() {
+                "window is unavailable or ineligible"
+            } else {
+                "window no longer exists"
+            }
+            .into());
+        };
+        let previous = self.overrides.get(&id).filter(|(owner, _)| *owner == target.owner);
+        let style = previous.map_or(style, |(_, base)| style.resolve(*base));
+        self.overrides.insert(id, (target.owner, style));
+        Ok(())
     }
 }

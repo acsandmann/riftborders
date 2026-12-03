@@ -27,12 +27,6 @@ impl State {
     }
 
     pub(super) fn plan_redraw(&mut self, batch: &mut Batch, old_focus: u32, drawable: bool) {
-        if batch.has(INVALIDATE) || !self.config.enabled {
-            self.borders.clear();
-        }
-        if !self.config.enabled {
-            return;
-        }
         if batch.has(RESCAN | FOCUS | MEMBERSHIP) || old_focus != self.focus.id {
             self.retire_borders();
         }
@@ -64,9 +58,6 @@ impl State {
     }
 
     pub(super) fn draw_borders(&mut self, batch: &mut Batch, drawable: bool) {
-        if !self.config.enabled {
-            return;
-        }
         let areas = (drawable && self.config.suppress_maximized)
             .then(work_areas)
             .unwrap_or_default();

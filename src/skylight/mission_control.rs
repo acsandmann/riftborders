@@ -56,8 +56,9 @@ impl MissionControl {
     }
 
     pub fn covers(&self, frame: CGRect) -> bool {
-        display_for(frame)
-            .is_some_and(|(display, _)| self.0.iter().any(|(_, rect)| *rect == Some(display)))
+        !self.0.is_empty()
+            && display_for(frame)
+                .is_some_and(|(display, _)| self.0.iter().any(|(_, rect)| *rect == Some(display)))
     }
 }
 fn marker(id: u32) -> Option<Option<CGRect>> {
