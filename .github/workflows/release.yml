@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to retry
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  SIGNER: 2F253A4AD8299F8467853BC7F19C2C492C8CB719
+  TAP_REPO: acsandmann/homebrew-tap
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Check release visibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" != public ]]; then
+            echo "::error::The Homebrew formula requires a public release download. Make the source repository public before publishing."
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" != v* || "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != false ]]; then
+            echo "::error::Expected a published release with a v-prefixed tag."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build and verify universal binary
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir dist
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/riftborders -output dist/riftborders
+          lipo dist/riftborders -verify_arch arm64
+          lipo dist/riftborders -verify_arch x86_64
+          chmod +x dist/riftborders
+          test "$(dist/riftborders --version)" = "riftborders ${RELEASE_TAG#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riftborders-universal
+          path: dist/riftborders
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: macos-26
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: riftborders-universal
+          path: dist
+      - name: Import Rift signing identity
+        uses: apple-actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ secrets.RIFT_SIGNING_P12 }}
+          p12-password: ${{ secrets.RIFT_SIGNING_PASSWORD }}
+      - name: Trust certificate and sign
+        run: |
+          set -euo pipefail
+          security find-certificate -c rift -p signing_temp.keychain > "$RUNNER_TEMP/rift.crt"
+          fingerprint=$(openssl x509 -in "$RUNNER_TEMP/rift.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')
+          if [[ "$fingerprint" != "$SIGNER" ]]; then
+            echo "::error::The imported certificate does not match the Rift signing identity."
+            exit 1
+          fi
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign \
+            -k /Library/Keychains/System.keychain "$RUNNER_TEMP/rift.crt"
+          chmod +x dist/riftborders
+          codesign --force --timestamp=none --sign "$SIGNER" \
+            --identifier git.acsandmann.riftborders dist/riftborders
+          codesign --verify --strict --all-architectures --verbose=2 dist/riftborders
+      - name: Publish archive or reuse the published asset
+        id: archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset="riftborders-universal-macos-${RELEASE_TAG#v}.tar.gz"
+          assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if grep -Fxq "$asset" <<< "$assets"; then
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset"
+          else
+            cp LICENSE dist/LICENSE
+            tar -C dist -czf "$asset" riftborders LICENSE
+            gh release upload "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY"
+          fi
+          echo "name=$asset" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Checkout Homebrew tap
+        if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TAP_REPO }}
+          ref: main
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      - name: Render and push Homebrew formula
+        if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.archive.outputs.name }}
+          SHA256: ${{ steps.archive.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          prerelease=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
+          if [[ "$prerelease" == true ]]; then
+            exit 0
+          fi
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest" != "$RELEASE_TAG" ]]; then
+            echo "Homebrew tracks the latest stable release."
+            exit 0
+          fi
+          version="${RELEASE_TAG#v}"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$ASSET"
+          formula=Formula/riftborders.rb
+          mkdir -p tap/Formula
+          sed -e "s|@URL@|$url|g" -e "s|@VERSION@|$version|g" -e "s|@SHA256@|$SHA256|g" \
+            packaging/riftborders.rb.in > "tap/$formula"
+          ruby -c "tap/$formula"
+          git -C tap add "$formula"
+          if git -C tap diff --cached --quiet; then
+            exit 0
+          fi
+          git -C tap -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "riftborders $version"
+          git -C tap push origin HEAD:main

@@ -1,0 +1,24 @@
+class Riftborders < Formula
+  desc "Window borders for macOS"
+  homepage "https://github.com/acsandmann/riftborders"
+  url "@URL@"
+  version "@VERSION@"
+  sha256 "@SHA256@"
+  license "AGPL-3.0-only"
+  depends_on :macos
+
+  def install
+    bin.install "riftborders"
+  end
+
+  service do
+    run [opt_bin/"riftborders"]
+    run_at_load true
+    process_type :interactive
+    error_log_path var/"log/riftborders.log"
+  end
+
+  test do
+    assert_equal "riftborders #{version}", shell_output("#{bin}/riftborders --version").strip
+  end
+end

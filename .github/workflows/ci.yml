@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - run: cargo +nightly fmt --all --check
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +stable test --locked --all-targets
+
+  tag:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag a changed package version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          version() {
+            python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])'
+          }
+          current=$(version < Cargo.toml)
+          if git cat-file -e "${BEFORE}:Cargo.toml" 2>/dev/null; then
+            previous=$(git show "${BEFORE}:Cargo.toml" | version)
+            if [[ "$current" == "$previous" ]]; then
+              exit 0
+            fi
+          fi
+
+          tag="v${current}"
+          if existing=$(git rev-parse --verify "refs/tags/${tag}^{commit}" 2>/dev/null); then
+            if [[ "$existing" == "$GITHUB_SHA" ]]; then
+              exit 0
+            fi
+            echo "::error::${tag} already points to ${existing}. Bump the package version."
+            exit 1
+          fi
+          git tag "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/${tag}"
