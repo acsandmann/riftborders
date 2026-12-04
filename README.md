@@ -21,8 +21,6 @@ both daemons were measured on the same mac in separate sessions. memory measurem
 <details>
 <summary>raw benchmark data</summary>
 
-<!-- benchmark-charts:start -->
-
 | benchmark | jankyborders | riftborders |
 | --- | ---: | ---: |
 | footprint at 400 × 300 pt (MiB) | 8.05 | 8.20 |
@@ -34,8 +32,6 @@ both daemons were measured on the same mac in separate sessions. memory measurem
 | CPU per 300 size jumps (ms) | 1481.21 | 166.51 |
 | CPU per 300 focus changes (ms) | 1811.38 | 329.08 |
 | CPU per 300 focus changes, active border only (ms) | 1821.95 | 291.86 |
-
-<!-- benchmark-charts:end -->
 
 </details>
 

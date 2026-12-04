@@ -9,7 +9,7 @@ use objc2_foundation::NSArray;
 use objc2_quartz_core::{
     CAGradientLayer, CALayer, CAShapeLayer, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
 };
-use slices::{Stroke, TextureKey};
+use slices::{CORNER_EXTENT_PER_RADIUS, Stroke, TextureKey};
 
 use crate::Result;
 use crate::config::{Placement, RenderPaint, Style};
@@ -65,7 +65,7 @@ impl BorderAppearance {
         };
         let half = target.frame.size.width.min(target.frame.size.height) / 2.;
         let fill_radius = style.radius.or(target.radius).unwrap_or(10.).min(half);
-        let extent = (fill_radius * 1.5).min(half);
+        let extent = (fill_radius * CORNER_EXTENT_PER_RADIUS).min(half);
         let appearance = Self {
             paint,
             background: if style.below { style.background } else { 0 },
@@ -392,6 +392,46 @@ impl Border {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inside_border_follows_native_continuous_corner() {
+        let mut style = crate::Config::default().style;
+        style.placement = Placement::Inside;
+        style.width = 2.;
+        let target = Target {
+            id: 1,
+            owner: 1,
+            sticky: false,
+            space: 1,
+            frame: rect(0., 0., 240., 232.),
+            scale: 2.,
+            radius: Some(45.),
+            level: 0,
+            sublevel: 0,
+        };
+        let paint = style.paint(true);
+        let (appearance, outline) = BorderAppearance::layout(target, style, paint);
+        let stroke = Stroke {
+            width: appearance.width,
+            extent: appearance.corner_extent,
+            scale: target.scale,
+            color: paint.mask_color(),
+            pad: 0.,
+        };
+        let path = stroke.path(outline.size);
+        // A native 45 pt window crosses the corner diagonal at about 13 pt.
+        let painted = |coordinate| unsafe {
+            objc2_core_graphics::CGPath::contains_point(
+                Some(&path),
+                std::ptr::null(),
+                CGPoint::new(coordinate, coordinate),
+                true,
+            )
+        };
+        assert!(!painted(12.));
+        assert!(painted(14.));
+    }
+
     #[test]
     fn exterior_never_encroaches_on_content() {
         for scale in [1., 2.] {

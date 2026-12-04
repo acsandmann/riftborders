@@ -298,7 +298,12 @@ pub(super) fn window_level(id: u32) -> Result<i32, ()> {
     read(|level| unsafe { SLSGetWindowLevel(*G_CONNECTION, id, level) }).ok_or(())
 }
 
-pub fn refresh_target(target: &mut Target, spaces: &Spaces, flags: u32, auto_radius: bool) -> bool {
+pub fn refresh_target(
+    target: &mut Target,
+    spaces: &Spaces,
+    flags: u32,
+    refresh_radius: bool,
+) -> bool {
     let mut ok = true;
     if flags & super::GEOMETRY != 0 {
         if let Some(frame) = window_bounds(target.id).filter(|&frame| valid_frame(frame)) {
@@ -314,7 +319,7 @@ pub fn refresh_target(target: &mut Target, spaces: &Spaces, flags: u32, auto_rad
             ok = false;
         }
     }
-    if flags & super::RESIZED != 0 && auto_radius {
+    if refresh_radius {
         ok &= refresh_corner_radius(target);
     }
     if flags & super::ORDER != 0 {
@@ -339,13 +344,19 @@ fn refresh_corner_radius(target: &mut Target) -> bool {
     let Some(iter) = query_ids([target.id]) else {
         return false;
     };
-    visit_windows(&iter, |window| {
+    let mut radius = None;
+    let complete = visit_windows(&iter, |window| {
         if window.id == target.id {
-            target.radius = corner_radius(window.iter, window.index);
+            radius = Some(corner_radius(window.iter, window.index));
         }
         Some(())
     })
-    .is_some()
+    .is_some();
+    if complete && let Some(radius) = radius {
+        target.radius = radius;
+        return true;
+    }
+    false
 }
 
 // macOS 27 private API: (iterator, index) -> retained array of radii.

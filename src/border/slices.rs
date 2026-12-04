@@ -11,9 +11,11 @@ use objc2_quartz_core::CALayer;
 
 use super::{argb_color, inset, rect};
 
-// One contour definition for both raster and vector rendering. Two cubics per
-// corner give a smooth, zero-curvature transition into the straight edges.
-// This approximates continuous macOS corners; the OS does not expose their path.
+// SwiftUI's continuous rounded rectangle starts turning this far from the
+// corner for a unit radius. The cubics below use that distance as their unit.
+pub(super) const CORNER_EXTENT_PER_RADIUS: f64 = 1.528665;
+
+// Share the continuous corner profile between cached textures and shape layers.
 fn contour(path: &CGMutablePath, r: CGRect, extent: f64) {
     let (x, y, w, h) = (r.origin.x, r.origin.y, r.size.width, r.size.height);
     let corner = extent.min(w.min(h) / 2.).max(0.);
@@ -33,8 +35,13 @@ fn contour(path: &CGMutablePath, r: CGRect, extent: f64) {
             CGAffineTransformMake(0., corner, corner, 0., x, y),
         ] {
             CGMutablePath::add_line_to_point(path, &transform, 1., 0.);
-            CGMutablePath::add_curve_to_point(path, &transform, 0.65, 0., 0.32, 0., 0.16, 0.16);
-            CGMutablePath::add_curve_to_point(path, &transform, 0., 0.32, 0., 0.65, 0., 1.);
+            CGMutablePath::add_curve_to_point(
+                path, &transform, 0.712053, 0., 0.568082, 0., 0.413102, 0.049004,
+            );
+            CGMutablePath::add_curve_to_point(
+                path, &transform, 0.243889, 0.110593, 0.110593, 0.243889, 0.049004, 0.413102,
+            );
+            CGMutablePath::add_curve_to_point(path, &transform, 0., 0.568082, 0., 0.712053, 0., 1.);
         }
         CGMutablePath::close_subpath(path);
     }

@@ -36,7 +36,7 @@ impl State {
         let mut retry = 0;
         let focus_changed = previous != self.focus.id;
         let broad = !drawable || changes.any(ORDER | RESCAN | OVERVIEW | SUBSCRIPTIONS);
-        let mut draw = |window: &mut Window, flags: u32| {
+        let mut draw = |window: &mut Window, flags: u32, desktop_order: u32| {
             let target = &mut window.target;
             let id = target.id;
             let focused = Some(id) == self.focus.id;
@@ -48,7 +48,12 @@ impl State {
 
             if drawable
                 && window.observed != self.revision
-                && !refresh_target(target, &self.spaces, flags, style.radius.is_none())
+                && !refresh_target(
+                    target,
+                    &self.spaces,
+                    flags | desktop_order,
+                    style.radius.is_none() && flags & (RESIZED | ORDER) != 0,
+                )
             {
                 retry |= RESCAN;
             }
@@ -57,7 +62,7 @@ impl State {
                 && target.scale > 0.
                 && !self.overview.covers(target.frame)
                 && !maximized(target.frame, &areas);
-            let reorder = flags & (ORDER | MEMBERSHIP) != 0;
+            let reorder = (flags | desktop_order) & (ORDER | MEMBERSHIP) != 0;
             let result = if visible {
                 match self.borders.entry(id) {
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -90,7 +95,7 @@ impl State {
         if broad {
             let order = changes.desktop & ORDER;
             for (&id, target) in &mut self.windows {
-                draw(target, changes.window_flags(id) | focus_flags(id) | order);
+                draw(target, changes.window_flags(id) | focus_flags(id), order);
             }
         } else {
             let extra = self
@@ -102,7 +107,7 @@ impl State {
             let pending = changes.windows.iter().map(|event| (event.id, event.flags));
             for (id, flags) in pending.chain(extra.map(|id| (id, 0))) {
                 if let Some(target) = self.windows.get_mut(&id) {
-                    draw(target, flags | focus_flags(id));
+                    draw(target, flags | focus_flags(id), 0);
                 }
             }
         }
