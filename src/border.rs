@@ -1,13 +1,19 @@
-mod layers;
 mod slices;
 
-use cgs::compositor::{LayerTransaction, WindowTransaction};
-use layers::Layers;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use cgs::compositor::{CgsWindow, LayerTransaction, WindowSurface, WindowTransaction};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGColor;
+use objc2_foundation::NSArray;
+use objc2_quartz_core::{
+    CAGradientLayer, CALayer, CAShapeLayer, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
+};
+use slices::{Stroke, TextureKey};
 
 use crate::Result;
-use crate::config::{Paint, Placement, Style};
-use crate::skylight::{self, Target};
+use crate::config::{Placement, RenderPaint, Style};
+use crate::skylight::{self, OverlayRegistration, Target};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
@@ -30,7 +36,7 @@ fn exterior(r: CGRect, width: f64, scale: f64) -> CGRect {
     rect(x, y, right - x, bottom - y)
 }
 
-fn local(frame: CGRect, target: CGRect) -> CGRect {
+fn layer_coordinates(frame: CGRect, target: CGRect) -> CGRect {
     rect(
         target.origin.x - frame.origin.x,
         frame.origin.y + frame.size.height - target.origin.y - target.size.height,
@@ -40,55 +46,68 @@ fn local(frame: CGRect, target: CGRect) -> CGRect {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Look {
-    paint: Paint,
+struct BorderAppearance {
+    paint: RenderPaint,
     background: u32,
     below: bool,
     width: f64,
-    radius: f64,
-    target_radius: f64,
+    corner_extent: f64,
+    fill_radius: f64,
 }
 
-impl Look {
-    fn for_window(target: Target, style: Style, focused: bool) -> (Self, CGRect) {
-        let paint = style.paint(focused);
-        let width = (style.width() * target.scale).round().max(1.) / target.scale;
-        let expansion = match (style.below(), style.placement()) {
+impl BorderAppearance {
+    fn layout(target: Target, style: Style, paint: RenderPaint) -> (Self, CGRect) {
+        let width = (style.width * target.scale).round().max(1.) / target.scale;
+        let expansion = match (style.below, style.placement) {
             (true, _) | (_, Placement::Outside) => width,
             (_, Placement::Center) => width / 2.,
             (_, Placement::Inside) => 0.,
         };
-        let t = target.frame;
-        let outline = inset(t, -expansion);
-        let half = t.size.width.min(t.size.height) / 2.;
-        let target_radius = style.radius().or(target.radius).unwrap_or(10.).min(half);
-        // Continuous-corner approximation shared by cached and vector paths.
-        let extent = (target_radius * 1.5).min(half);
-        let radius = if extent == 0. { 0. } else { extent + expansion };
-        let look = Look {
+        let half = target.frame.size.width.min(target.frame.size.height) / 2.;
+        let fill_radius = style.radius.or(target.radius).unwrap_or(10.).min(half);
+        let extent = (fill_radius * 1.5).min(half);
+        let appearance = Self {
             paint,
-            background: if style.below() { style.background() } else { 0 },
-            below: style.below(),
+            background: if style.below { style.background } else { 0 },
+            below: style.below,
             width,
-            radius,
-            target_radius,
+            corner_extent: if extent == 0. { 0. } else { extent + expansion },
+            fill_radius,
         };
-        (look, outline)
+        (appearance, inset(target.frame, -expansion))
     }
 }
 
 #[derive(Clone, Copy)]
-struct Applied {
+struct Presentation {
     target: Target,
-    look: Look,
+    appearance: BorderAppearance,
     frame: CGRect,
     ring: CGRect,
 }
 
-#[derive(Default)]
+fn argb_color(argb: u32) -> CFRetained<CGColor> {
+    let channel = |shift: u32| ((argb >> shift) & 255) as f64 / 255.;
+    CGColor::new_generic_rgb(channel(16), channel(8), channel(0), channel(24))
+}
+
 pub struct Border {
-    layers: Option<Layers>,
-    applied: Option<Applied>,
+    // Drop the CA surface while its owning window is still alive.
+    surface: WindowSurface,
+    window: CgsWindow,
+    _registration: OverlayRegistration,
+    root: Retained<CALayer>,
+    ring: Retained<CALayer>,
+    gradient: Option<Retained<CAGradientLayer>>,
+    fill: Option<Retained<CALayer>>,
+    ring_contents: RingContents,
+    presentation: Option<Presentation>,
+}
+
+enum RingContents {
+    Empty,
+    Raster(TextureKey),
+    Vector(Retained<CAShapeLayer>),
 }
 
 #[derive(Default)]
@@ -104,10 +123,10 @@ impl Update {
     }
 
     fn windows(&mut self) -> Result<&WindowTransaction> {
-        if self.windows.is_none() {
-            self.windows = Some(WindowTransaction::new()?);
-        }
-        Ok(self.windows.as_ref().unwrap())
+        Ok(match &mut self.windows {
+            Some(windows) => windows,
+            slot => slot.insert(WindowTransaction::new()?),
+        })
     }
 
     pub fn commit(self) {
@@ -119,81 +138,97 @@ impl Update {
 }
 
 impl Border {
-    pub fn reconcile(
-        &mut self,
-        desired: Option<(Target, Style, bool)>,
-        reorder: bool,
-        update: &mut Update,
-    ) -> Result<()> {
-        let result = match desired {
-            Some((target, style, focused)) => self.show(target, style, focused, reorder, update),
-            None if self.applied.take().is_some() => {
-                self.layers.as_ref().map_or(Ok(()), |layers| {
-                    update.layers();
-                    layers.hide()
-                })
-            }
-            None => Ok(()),
-        };
-        if result.is_err() {
-            *self = Self::default();
-        }
-        result
+    pub fn new(update: &mut Update) -> Result<Self> {
+        update.layers();
+        let frame = rect(0., 0., 1., 1.);
+        let root = CALayer::new();
+        let ring = CALayer::new();
+        root.setAnchorPoint(CGPoint::ZERO);
+        root.setFrame(frame);
+        root.setMasksToBounds(true);
+        root.setHidden(true);
+        root.addSublayer(&ring);
+        // SkyLight bridges buffered windows for cross-process ordering. Bind the
+        // layer tree to a compositor surface and leave the window backing undrawn.
+        let window = CgsWindow::new(frame)?;
+        let registration = OverlayRegistration::new(window.id());
+        // Never let our synthetic window participate in ordinary focus cycling.
+        window.set_tags(crate::skylight::IGNORE_CYCLE)?;
+        window.clear_tags(crate::skylight::DOCUMENT)?;
+        window.set_opacity(false)?;
+        window.disable_shadow();
+        let surface = WindowSurface::new_scaled(window.id(), frame, &root, 1.)?;
+        Ok(Self {
+            _registration: registration,
+            surface,
+            window,
+            root,
+            ring,
+            gradient: None,
+            fill: None,
+            ring_contents: RingContents::Empty,
+            presentation: None,
+        })
     }
 
-    fn show(
+    pub fn hide(&mut self, update: &mut Update) -> Result<()> {
+        if self.presentation.take().is_some() {
+            update.layers();
+            self.order_out()?;
+        }
+        Ok(())
+    }
+
+    pub fn show(
         &mut self,
         mut target: Target,
         style: Style,
-        focused: bool,
+        paint: RenderPaint,
         reorder: bool,
         update: &mut Update,
     ) -> Result<()> {
-        if !style.hidpi() {
+        if !style.hidpi {
             target.scale = 1.;
         }
-        let (look, outline) = Look::for_window(target, style, focused);
-        let old = self.applied;
-        if old.is_some_and(|p| p.target == target && p.look == look) {
-            if reorder {
-                // Restore stacking without opening a geometry transaction.
-                let window = &self.layers.as_ref().unwrap().window;
-                if look.below {
-                    window.order_below(Some(target.id))?;
-                } else {
-                    window.order_above(Some(target.id))?;
-                }
+        let (appearance, outline) = BorderAppearance::layout(target, style, paint);
+        let old = self.presentation;
+        let window = &self.window;
+        if old.is_some_and(|p| p.target == target && p.appearance == appearance) {
+            if !reorder {
+                return Ok(());
             }
-            return Ok(());
+            // Restore stacking without opening a geometry transaction.
+            let order = if appearance.below {
+                CgsWindow::order_below
+            } else {
+                CgsWindow::order_above
+            };
+            return Ok(order(window, Some(target.id))?);
         }
 
-        let frame = exterior(outline, look.paint.padding(), target.scale);
+        let frame = exterior(outline, appearance.paint.padding(), target.scale);
         let size_changed = old.is_none_or(|p| p.frame.size != frame.size);
         let scale_changed = old.is_none_or(|p| p.target.scale != target.scale);
         let space_changed =
             old.is_none_or(|p| (p.target.space, p.target.sticky) != (target.space, target.sticky));
-        let appearance =
-            old.is_none_or(|p| (p.look.paint, p.look.background) != (look.paint, look.background));
-        let ring = local(frame, outline);
-        let layer_changes = size_changed
+        let paint_changed = old.is_none_or(|p| {
+            p.appearance.paint != appearance.paint
+                || p.appearance.background != appearance.background
+        });
+        let ring = layer_coordinates(frame, outline);
+        let layer_changes = space_changed
             || scale_changed
-            || space_changed
-            || old.is_none_or(|p| p.look != look || p.ring != ring);
+            || size_changed
+            || old.is_none_or(|p| p.appearance != appearance || p.ring != ring);
         if layer_changes {
             update.layers();
         }
 
-        self.applied = None;
-        let layers = match &mut self.layers {
-            Some(layers) => layers,
-            slot => slot.insert(Layers::new()?),
-        };
-        if space_changed && old.is_some() {
-            layers.hide()?;
-        }
-        let window = &layers.window;
         if space_changed {
-            const STICKY: u64 = 1 << 11;
+            if old.is_some() {
+                self.order_out()?;
+            }
+            use crate::skylight::STICKY;
             if !target.sticky && old.is_none_or(|p| p.target.sticky) {
                 window.clear_tags(STICKY)?;
             }
@@ -202,44 +237,155 @@ impl Border {
                 window.set_tags(STICKY)?;
             }
         }
-        let stack_key = |t: Target, below| (t.id, t.owner, t.level, t.sublevel, below);
-        let stack_changed =
-            old.is_none_or(|p| stack_key(p.target, p.look.below) != stack_key(target, look.below));
+        let stack_changed = old.is_none_or(|p| {
+            p.target.id != target.id
+                || p.target.owner != target.owner
+                || p.target.level != target.level
+                || p.target.sublevel != target.sublevel
+                || p.appearance.below != appearance.below
+        });
         if stack_changed {
             window.set_level(target.level)?;
             window.set_sublevel(target.sublevel)?;
         }
         if scale_changed {
-            layers.set_scale(target.scale)?;
+            self.surface.set_scale(target.scale)?;
+            self.root.setContentsScale(target.scale);
+            self.ring.setContentsScale(target.scale);
         }
-        if appearance {
-            layers.paint(look.paint, look.background);
+        if paint_changed {
+            self.paint(appearance.paint, appearance.background);
         }
+        let bounds = CGRect::new(CGPoint::ZERO, frame.size);
         if layer_changes {
-            layers.root.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
-            layers.layout(ring, frame, target, look);
-            layers.root.setHidden(false);
+            self.root.setFrame(bounds);
+            self.layout(ring, frame, target, appearance);
+            self.root.setHidden(false);
         }
 
-        let window = &layers.window;
+        let window = &self.window;
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
         let order = stack_changed || reorder || space_changed;
-        let fast_moved =
-            moved && !layer_changes && !order && skylight::move_overlay(window.id(), frame.origin);
+        let fast_moved = moved
+            && !layer_changes
+            && !order
+            && skylight::move_overlay_on_display_seed(window.id(), frame.origin);
         if !fast_moved && (size_changed || moved || order) {
             let tx = update.windows()?;
             if size_changed {
                 tx.set_rounded_frame(window, frame, 0.)?;
-                layers.surface.set_bounds_in(tx, CGRect::new(CGPoint::ZERO, frame.size));
+                self.surface.set_bounds_in(tx, bounds);
             } else if moved {
                 tx.move_window(window, frame.origin);
             }
             if order {
-                tx.order_relative(window, target.id, look.below);
+                tx.order_relative(window, target.id, appearance.below);
             }
         }
-        self.applied = Some(Applied { target, look, frame, ring });
+        self.presentation = Some(Presentation {
+            target,
+            appearance,
+            frame,
+            ring,
+        });
         Ok(())
+    }
+
+    fn paint(&mut self, paint: RenderPaint, background: u32) {
+        if background >> 24 != 0 {
+            let fill = self.fill.get_or_insert_with(|| {
+                let layer = CALayer::new();
+                unsafe { layer.setCornerCurve(kCACornerCurveContinuous) };
+                self.root.insertSublayer_atIndex(&layer, 0);
+                layer
+            });
+            fill.setBackgroundColor(Some(&argb_color(background)));
+        } else if let Some(fill) = self.fill.take() {
+            fill.removeFromSuperlayer();
+        }
+        if let RenderPaint::Gradient { left, right, descending } = paint {
+            let gradient = self.gradient.get_or_insert_with(|| {
+                let gradient = CAGradientLayer::new();
+                self.ring.removeFromSuperlayer();
+                unsafe { gradient.setMask(Some(&self.ring)) };
+                self.root.addSublayer(&gradient);
+                gradient
+            });
+            let start = if descending { 1. } else { 0. };
+            gradient.setStartPoint(CGPoint::new(0., start));
+            gradient.setEndPoint(CGPoint::new(1., 1. - start));
+            let (left, right) = (argb_color(left), argb_color(right));
+            // CGColor is an Objective-C CF object accepted by CAGradientLayer.
+            let objects = [&left, &right]
+                .map(|color| unsafe { &*CFRetained::as_ptr(color).as_ptr().cast::<AnyObject>() });
+            let colors = NSArray::from_slice(&objects);
+            unsafe { gradient.setColors(Some(&colors)) };
+        } else if let Some(gradient) = self.gradient.take() {
+            unsafe { gradient.setMask(None) };
+            gradient.removeFromSuperlayer();
+            self.root.addSublayer(&self.ring);
+        }
+    }
+
+    fn layout(
+        &mut self,
+        ring: CGRect,
+        frame: CGRect,
+        target: Target,
+        appearance: BorderAppearance,
+    ) {
+        let bounds = CGRect::new(CGPoint::ZERO, frame.size);
+        let stroke = Stroke {
+            width: appearance.width,
+            extent: appearance.corner_extent,
+            scale: target.scale,
+            color: appearance.paint.mask_color(),
+            pad: appearance.paint.padding(),
+        };
+        let ring = inset(ring, -stroke.pad);
+        self.ring.setFrame(ring);
+        let key = TextureKey::new(ring.size, stroke);
+        let installed = matches!((&self.ring_contents, key), (RingContents::Raster(old), Some(key)) if *old == key);
+        if !installed && let Some(key) = key.filter(|key| key.install(&self.ring)) {
+            if let RingContents::Vector(layer) = &self.ring_contents {
+                layer.removeFromSuperlayer();
+            }
+            self.ring_contents = RingContents::Raster(key);
+        } else if !installed {
+            // Oversized corners use the same contour directly in a shape layer.
+            if !matches!(self.ring_contents, RingContents::Vector(_)) {
+                unsafe { self.ring.setContents(None) };
+                let layer = CAShapeLayer::new();
+                unsafe { layer.setFillRule(kCAFillRuleEvenOdd) };
+                self.ring.addSublayer(&layer);
+                self.ring_contents = RingContents::Vector(layer);
+            }
+            let RingContents::Vector(vector) = &self.ring_contents else {
+                unreachable!()
+            };
+            vector.setFrame(CGRect::new(CGPoint::ZERO, ring.size));
+            vector.setContentsScale(target.scale);
+            let color = argb_color(stroke.color);
+            vector.setFillColor(Some(&color));
+            vector.setPath(Some(&stroke.path(ring.size)));
+            vector.setShadowColor(Some(&color));
+            vector.setShadowOpacity(if stroke.pad > 0. { 1. } else { 0. });
+            vector.setShadowRadius(10.);
+            vector.setShadowOffset(CGSize::ZERO);
+        }
+        if let Some(gradient) = &self.gradient {
+            gradient.setFrame(bounds);
+            gradient.setContentsScale(target.scale);
+        }
+        if let Some(fill) = &self.fill {
+            fill.setFrame(layer_coordinates(frame, target.frame));
+            fill.setCornerRadius(appearance.fill_radius);
+        }
+    }
+
+    fn order_out(&self) -> Result<()> {
+        self.root.setHidden(true);
+        Ok(self.window.order_out()?)
     }
 }
 

@@ -1,14 +1,16 @@
-use std::sync::atomic::Ordering;
-
 use super::ffi::*;
-use super::windows::{Spaces, Window, owner_of, query_ids, visit_windows};
-use super::{TRACE, Target, connection_pid};
+use super::windows::{Geometry, Spaces, Window, owner_of, query_ids, visit_windows};
+use super::{Target, connection_pid};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
-    fn AXUIElementCreateApplication(pid: i32) -> Owned;
-    fn AXUIElementCopyAttributeValue(app: &CFType, attr: &CFString, value: &mut Owned) -> i32;
+    fn AXUIElementCreateApplication(pid: i32) -> NullableRetained;
+    fn AXUIElementCopyAttributeValue(
+        app: &CFType,
+        attr: &CFString,
+        value: &mut NullableRetained,
+    ) -> i32;
     fn AXUIElementSetMessagingTimeout(app: &CFType, seconds: f32) -> i32;
     fn _AXUIElementGetWindow(window: &CFType, id: *mut u32) -> i32;
 }
@@ -21,18 +23,9 @@ fn ax_window(owner: i32) -> Option<u32> {
         if AXUIElementSetMessagingTimeout(&app, 0.025) != 0 {
             return None;
         }
-        let mut value = None;
-        if AXUIElementCopyAttributeValue(
-            &app,
-            &CFString::from_static_str("AXFocusedWindow"),
-            &mut value,
-        ) != 0
-        {
-            return None;
-        }
-        let value = value?;
-        let mut id = 0;
-        (_AXUIElementGetWindow(&value, &mut id) == 0).then_some(id)
+        let attribute = CFString::from_static_str("AXFocusedWindow");
+        let window = read(|value| AXUIElementCopyAttributeValue(&app, &attribute, value))??;
+        read(|id| _AXUIElementGetWindow(&window, id)).filter(|id| *id != 0)
     }
 }
 
@@ -52,49 +45,58 @@ pub(super) fn app_allowed(config: &crate::Config, owner: i32) -> bool {
         return true;
     }
     let name = running.as_ref().and_then(|app| app.localizedName()).map(|s| s.to_string());
-    let mut bytes = [0u8; 256];
-    let process = super::process_name(pid, &mut bytes).map(String::from_utf8_lossy);
     let matches = |list: &[String]| {
-        [name.as_deref(), process.as_deref(), bundle.as_deref()]
+        [name.as_ref(), bundle.as_ref()]
             .into_iter()
             .flatten()
-            .any(|name| list.iter().any(|item| item == name))
+            .any(|name| list.contains(name))
     };
-    !matches(&config.blacklist) && (config.whitelist.is_empty() || matches(&config.whitelist))
+    if matches(&config.blacklist) {
+        return false;
+    }
+    let named = config.whitelist.is_empty() || matches(&config.whitelist);
+    if named && config.blacklist.is_empty() {
+        return true;
+    }
+    let mut bytes = [0; 256];
+    let process = super::process_name(pid, &mut bytes).map(String::from_utf8_lossy);
+    let matches_process = |list: &[String]| {
+        process.as_deref().is_some_and(|name| list.iter().any(|item| item == name))
+    };
+    !matches_process(&config.blacklist) && (named || matches_process(&config.whitelist))
 }
 
 // Keep the focused app subscribed, so an untracked sibling can become key.
 #[derive(Default)]
 pub struct Focus {
-    pub id: u32,
-    pub owner: i32,
-    pub windows: Vec<u32>,
+    pub id: Option<u32>,
+    pub owner: Option<i32>,
+    pub siblings: Vec<u32>,
 }
-pub fn focused(
-    config: &crate::Config,
-    visible_spaces: &Spaces,
-    previous: Option<Target>,
-) -> Option<(Focus, Option<Target>)> {
+#[derive(Default)]
+pub struct FocusObservation {
+    pub focus: Focus,
+    pub target: Option<Target>,
+}
+
+pub fn focused(config: &crate::Config, visible_spaces: &Spaces) -> Option<FocusObservation> {
     unsafe {
         let cid = *G_CONNECTION;
         let mut psn = [0; 2];
         let mut fallback = 0;
-        let mut owner = 0;
         if SLPSGetKeyFocusProcess(&mut psn, &mut fallback) != 0 {
             return None;
         }
-        if psn == [0, 0] || visible_spaces.visible.is_empty() {
-            return Some((Focus::default(), None));
+        if psn == [0, 0] || visible_spaces.ids().next().is_none() {
+            return Some(FocusObservation::default());
         }
-        if SLSGetConnectionIDForPSN(cid, &psn, &mut owner) != 0 || owner == 0 {
-            return None;
+        let owner =
+            read(|owner| SLSGetConnectionIDForPSN(cid, &psn, owner)).filter(|owner| *owner != 0)?;
+        if super::is_daemon_connection(owner) {
+            return Some(FocusObservation::default());
         }
-        if super::own_connection(owner) {
-            return Some((Focus::default(), None));
-        }
-        let ax = config.ax_focus.then(|| ax_window(owner)).flatten().filter(|&id| id != 0);
-        let spaces: Vec<_> =
-            visible_spaces.visible.iter().map(|&id| CFNumber::new_i64(id as i64)).collect();
+        let ax = config.ax_focus.then(|| ax_window(owner)).flatten();
+        let spaces: Vec<_> = visible_spaces.ids().map(|id| CFNumber::new_i64(id as i64)).collect();
         let spaces = CFArray::from_retained_objects(&spaces);
         let keys = [
             SLSWindowQueryKeyOwner,
@@ -105,66 +107,59 @@ pub fn focused(
         let query = SLSWindowQueryCreate(&CFDictionary::from_slices(&keys, &values))?;
         let result = SLSWindowQueryRun(cid, &query, 2)?;
         let iter = SLSWindowQueryResultCopyWindows(&*result)?;
-        let trace = TRACE.load(Ordering::Relaxed);
-        if trace {
-            let count = SLSWindowIteratorGetCount(&*iter);
-            eprintln!("focus owner={owner} count={count}");
-        }
-        let mut windows = Vec::new();
-        let mut selected = None;
+        let mut focus = Focus {
+            owner: Some(owner),
+            ..Focus::default()
+        };
+        let mut selection = None;
         let allowed = app_allowed(config, owner);
-        let select = |window: &Window, geometry| {
-            let target = if allowed {
-                window.target(visible_spaces, Some(owner), previous, geometry)
+        let observe = |window: &Window, geometry: Result<Option<Geometry>, ()>| match geometry {
+            Ok(Some(geometry)) if allowed => window.target(visible_spaces, owner, geometry),
+            Err(error) if allowed => Err(error),
+            _ => Ok(None),
+        };
+        let geometry = |window: &Window, candidate| {
+            if candidate {
+                window.visible_geometry()
             } else {
-                Some(None)
-            };
-            (window.id, target)
+                Ok(None)
+            }
         };
         visit_windows(&iter, |window| {
-            if window.id == 0 {
-                return Some(());
+            let candidate = window.is_candidate();
+            if candidate {
+                focus.siblings.push(window.id);
             }
-            let plausible = window.plausible();
-            if plausible {
-                windows.push(window.id);
-            }
-
-            // AX wins even if its window is ineligible. Otherwise use the
-            // first visible candidate in WindowServer stacking order.
             let is_ax = ax == Some(window.id);
-            if is_ax || selected.is_none() {
-                let geometry = window.geometry(plausible);
-                if trace {
-                    window.trace_candidate(geometry.as_ref().map(Option::is_some));
-                }
-                if is_ax || !matches!(geometry, Some(None)) {
-                    selected = Some(select(&window, geometry));
+            if is_ax || candidate && selection.is_none() {
+                let bounds = geometry(&window, candidate);
+                // Failed observations retain the previous focus. AX can also select ineligible windows.
+                if is_ax || !matches!(bounds, Ok(None)) {
+                    selection = Some((window.id, observe(&window, bounds)));
                 }
             }
             Some(())
         })?;
-        if let Some(id) = ax.filter(|id| selected.is_none_or(|(wid, _)| wid != *id))
-            && owner_of(id) == Some(owner)
-            && let Some(iter) = query_ids([id])
+        if let Some(id) = ax.filter(|id| selection.as_ref().is_none_or(|(wid, _)| wid != id))
+            && owner_of(id)? == owner
         {
-            visit_windows(&iter, |window| {
+            visit_windows(&*query_ids([id])?, |window| {
                 if window.id == id {
-                    selected = Some(select(&window, window.geometry(window.plausible())));
+                    let target =
+                        observe(&window, geometry(&window, allowed && window.is_candidate()));
+                    selection = Some((id, target));
                 }
                 Some(())
-            });
+            })?;
         }
-        let (id, target) = selected.unwrap_or((0, Some(None)));
-        if id != 0 {
-            windows.push(id);
+        let mut target = None;
+        if let Some((id, result)) = selection {
+            target = result.ok()?;
+            focus.id = Some(id);
+            focus.siblings.push(id);
         }
-        windows.sort_unstable();
-        windows.dedup();
-        let target = target?;
-        if trace {
-            eprintln!("focus id={id} target={target:?}");
-        }
-        Some((Focus { id, owner, windows }, target))
+        focus.siblings.sort_unstable();
+        focus.siblings.dedup();
+        Some(FocusObservation { focus, target })
     }
 }

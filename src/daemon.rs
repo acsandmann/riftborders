@@ -3,164 +3,155 @@ mod desktop;
 mod redraw;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dispatch2::DispatchQueue;
-use objc2_core_foundation::*;
+use objc2_core_foundation::CFRunLoop;
 
-use crate::commands::{self, Commands};
-use crate::config::Style;
+use crate::commands::{self, CommandSocket};
+use crate::config::{Style, StylePatch};
 use crate::skylight::*;
 use crate::{Config, Result, border};
 
 const DEFERRED: u32 = 1 << 13;
-const RETRY: u32 = 1 << 14;
+const SUBSCRIPTIONS: u32 = 1 << 14;
+
+#[derive(Default)]
+pub(super) struct ConfigSource {
+    pub path: PathBuf,
+    pub explicit: bool,
+    pub legacy: bool,
+    pub options: Vec<String>,
+}
+
+impl ConfigSource {
+    fn read(&self) -> Result<Config> {
+        Config::read(&self.path, self.explicit, &self.options, self.legacy)
+    }
+}
+
+struct Override {
+    owner: i32,
+    patch: StylePatch,
+    style: Style,
+}
+
+struct Window {
+    target: Target,
+    observed: u64,
+}
 
 #[derive(Default)]
 struct State {
     config: Config,
-    path: PathBuf,
-    explicit: bool,
-    legacy: bool,
-    options: Vec<String>,
+    source: ConfigSource,
     notifications: Notifications,
     spaces: Spaces,
     overview: MissionControl,
     focus: Focus,
-    targets: HashMap<u32, Target>,
-    overrides: HashMap<u32, (i32, Style)>,
+    windows: HashMap<u32, Window>,
+    revision: u64,
     borders: HashMap<u32, border::Border>,
+    overrides: HashMap<u32, Override>,
+    inspect_ids: Vec<u32>,
     deferred: u32,
 }
 
 impl State {
-    fn update(&mut self, batch: &mut Batch) {
-        batch.prepare(&mut self.deferred);
-        if batch.events.is_empty() && batch.dirty == 0 {
+    fn update(&mut self, changes: &mut Changes) {
+        let deferred = changes.any(DEFERRED);
+        if deferred {
+            changes.desktop |= std::mem::take(&mut self.deferred);
+        }
+        changes.windows.retain_mut(|event| {
+            if event.flags & CREATED == 0 || !overlay_created(event.id) {
+                return true;
+            }
+            // A newly registered overlay may have inherited a retired target's WID.
+            event.flags &= MEMBERSHIP | DESTROYED;
+            event.flags & DESTROYED != 0
+        });
+        if changes.desktop == 0 && changes.windows.is_empty() {
             return;
         }
 
         let drawable = self.config.enabled && system::desktop_awake();
-        let old_focus = self.focus.id;
-        if !batch.geometry_only() {
-            self.refresh_desktop(batch, old_focus, drawable);
-            if batch.has(INVALIDATE) || !self.config.enabled {
+        let previous = self.focus.id;
+        self.revision += 1;
+        let mut retry = 0;
+        if changes.desktop != 0
+            || changes.windows.iter().any(|event| event.flags & !(GEOMETRY | RESIZED) != 0)
+        {
+            retry = self.refresh_desktop(changes, drawable);
+            if changes.any(INVALIDATE) || !self.config.enabled {
                 self.borders.clear();
-            }
-            if self.config.enabled {
-                self.plan_redraw(batch, old_focus, drawable);
             }
         }
         if self.config.enabled {
-            self.draw_borders(batch, drawable);
+            retry |= self.draw_borders(changes, previous, drawable);
         }
-        if batch.failed && !batch.has(RETRY) {
-            self.schedule(RETRY);
+        if !deferred {
+            if drawable && changes.any(FOCUS | RESCAN | ORDER) {
+                retry |= FOCUS;
+            }
+            if retry != 0 {
+                self.schedule(retry);
+            }
         }
     }
 
-    fn schedule(&mut self, flag: u32) {
+    fn observe(&mut self, target: Target) {
+        self.windows.insert(target.id, Window {
+            target,
+            observed: self.revision,
+        });
+    }
+
+    fn schedule(&mut self, flags: u32) {
         if self.deferred == 0 {
             let when = Duration::from_millis(40).try_into().unwrap();
             DispatchQueue::main().after(when, || request(DEFERRED)).unwrap();
         }
-        self.deferred |= flag;
+        self.deferred |= flags;
     }
 }
 
-// Reuse both buffers between run-loop turns. Native callbacks enqueue into a
-// separate buffer so a new event cannot change the batch being processed.
-#[derive(Default)]
-struct Batch {
-    dirty: u32,
-    events: Vec<(u32, u32)>,
-    inspect: Vec<u32>,
-    failed: bool,
-}
-impl Batch {
-    fn receive(&mut self) {
-        self.events.clear();
-        loop {
-            self.dirty = take_pending(&mut self.events);
-            if self.dirty != 0 || !self.events.is_empty() {
-                return;
-            }
-            // Sleep until macOS delivers a socket, timer, or WindowServer event.
-            objc2::rc::autoreleasepool(|_| {
-                CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, f64::MAX, true)
-            });
-        }
-    }
-
-    fn prepare(&mut self, deferred: &mut u32) {
-        self.events.retain(|&(id, flags)| !overlay_event(id, flags));
-        self.inspect.clear();
-        self.failed = false;
-        if self.has(DEFERRED) {
-            self.dirty |= std::mem::take(deferred);
-        }
-        if self.has(RETRY) {
-            self.dirty |= RESCAN | FOCUS | ORDER;
-        }
-        if self.has(system::APPEARANCE) {
-            system::invalidate_appearance();
-            self.dirty |= RESCAN;
-        }
-        if self.has(DISPLAYS_CHANGED) {
-            invalidate_displays();
-        }
-    }
-
-    fn geometry_only(&self) -> bool {
-        self.dirty == 0 && self.events.iter().all(|&(_, flags)| flags == GEOMETRY)
-    }
-
-    fn has(&self, flags: u32) -> bool { self.dirty & flags != 0 }
-}
-
-pub(super) fn run(
-    home: &Path,
-    path: Option<&Path>,
-    options: &[String],
-    socket: PathBuf,
-    legacy: bool,
-) -> Result<()> {
+pub(super) fn run(source: ConfigSource, socket: PathBuf) -> Result<()> {
+    let config = source.read()?;
     TRACE.store(
         std::env::var_os("RIFTBORDERS_TRACE").is_some(),
         Ordering::Relaxed,
     );
     let runloop = CFRunLoop::current().ok_or("no run loop")?;
-    let _events = EventPort::new(&runloop)?;
+    let _event_port = EventPort::new(&runloop)?;
     if !objc2_app_kit::NSApplication::load() {
         return Err("AppKit initialization failed".into());
     }
-    let commands = Commands::new(socket)?;
-    let _watch = commands::source::Watch::new(commands.socket.try_clone()?.into());
-    let _system = system::SystemNotifications::new();
-    let config_path = Config::path(home, path)?;
+    let commands = CommandSocket::bind(socket)?;
+    commands.socket.set_nonblocking(true)?;
+    let _watch = commands::source::CommandSources::new(commands.socket.try_clone()?.into());
+    let _system =
+        system::SystemNotifications::new().ok_or("system notification center unavailable")?;
     let mut state = State {
-        config: Config::read(&config_path, path.is_some(), options, legacy)?,
-        path: config_path,
-        explicit: path.is_some(),
-        options: options.to_vec(),
-        legacy,
+        config,
+        source,
         notifications: Notifications::new()?,
-        ..State::default()
+        ..Default::default()
     };
-    let mut batch = Batch::default();
+    let mut changes = Changes::default();
     loop {
-        batch.receive();
-        if batch.has(commands::STOP) {
+        changes.receive();
+        if changes.any(commands::STOP) {
             return Ok(());
         }
         objc2::rc::autoreleasepool(|_| {
-            if batch.has(commands::COMMAND) {
+            if changes.any(commands::COMMAND) {
                 commands.serve(|message| state.command(message));
-                batch.dirty &= !commands::COMMAND;
+                changes.desktop &= !commands::COMMAND;
             }
-            state.update(&mut batch);
+            state.update(&mut changes);
         });
     }
 }

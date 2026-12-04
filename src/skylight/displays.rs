@@ -3,9 +3,15 @@ use std::cell::RefCell;
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::*;
 
-thread_local! { static DISPLAYS: RefCell<Vec<(CGRect, f64)>> = const { RefCell::new(Vec::new()) }; }
+#[derive(Clone, Copy)]
+pub(super) struct Display {
+    pub bounds: CGRect,
+    pub scale: f64,
+}
+
+thread_local! { static DISPLAYS: RefCell<Vec<Display>> = const { RefCell::new(Vec::new()) }; }
 pub fn invalidate_displays() { DISPLAYS.with_borrow_mut(Vec::clear); }
-pub(super) fn with_displays<T>(read: impl FnOnce(&[(CGRect, f64)]) -> T) -> T {
+pub(super) fn with_displays<T>(read: impl FnOnce(&[Display]) -> T) -> T {
     DISPLAYS.with_borrow_mut(|displays| {
         if displays.is_empty() {
             let (mut ids, mut count) = ([0; 32], 0);
@@ -18,10 +24,10 @@ pub(super) fn with_displays<T>(read: impl FnOnce(&[(CGRect, f64)]) -> T) -> T {
                     };
                     let width = CGDisplayMode::width(Some(&mode));
                     if width != 0 {
-                        displays.push((
-                            CGDisplayBounds(id),
-                            CGDisplayMode::pixel_width(Some(&mode)) as f64 / width as f64,
-                        ));
+                        displays.push(Display {
+                            bounds: CGDisplayBounds(id),
+                            scale: CGDisplayMode::pixel_width(Some(&mode)) as f64 / width as f64,
+                        });
                     }
                 }
             }
@@ -30,28 +36,32 @@ pub(super) fn with_displays<T>(read: impl FnOnce(&[(CGRect, f64)]) -> T) -> T {
     })
 }
 
-pub(super) fn display_for(frame: CGRect) -> Option<(CGRect, f64)> {
-    fn overlap(a: f64, aw: f64, b: f64, bw: f64) -> f64 {
-        ((a + aw).min(b + bw) - a.max(b)).max(0.)
-    }
+pub(super) fn display_for(frame: CGRect) -> Option<Display> {
+    let end = frame.max();
     with_displays(|displays| {
         displays
             .iter()
-            .copied()
-            .filter_map(|(r, scale)| {
-                let area = overlap(r.origin.x, r.size.width, frame.origin.x, frame.size.width)
-                    * overlap(r.origin.y, r.size.height, frame.origin.y, frame.size.height);
-                (area > 0.).then_some((area, (r, scale)))
+            .filter_map(|display| {
+                let bounds = display.bounds;
+                let far = bounds.max();
+                let width = end.x.min(far.x) - frame.origin.x.max(bounds.origin.x);
+                let height = end.y.min(far.y) - frame.origin.y.max(bounds.origin.y);
+                (width > 0. && height > 0.).then_some((width * height, display))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, display)| display)
+            .map(|(_, display)| *display)
     })
 }
 
-pub(super) fn overview_display(bounds: CGRect, spaces_bar: bool) -> Option<CGRect> {
+pub(super) enum MarkerShape {
+    SpacesBar,
+    Backdrop,
+}
+
+pub(super) fn overview_display(bounds: CGRect, shape: MarkerShape) -> Option<CGRect> {
     with_displays(|displays| {
-        displays.iter().map(|&(r, _)| r).find(|r| {
-            if !spaces_bar {
+        displays.iter().map(|display| display.bounds).find(|r| {
+            if matches!(shape, MarkerShape::Backdrop) {
                 return *r == bounds;
             }
             bounds.origin == r.origin
@@ -63,9 +73,7 @@ pub(super) fn overview_display(bounds: CGRect, spaces_bar: bool) -> Option<CGRec
 }
 
 pub fn work_areas() -> Vec<CGRect> {
-    let Some(mtm) = objc2::MainThreadMarker::new() else {
-        return Vec::new();
-    };
+    let mtm = objc2::MainThreadMarker::new().expect("work-area queries run on the main thread");
     let height = CGDisplayBounds(CGMainDisplayID()).size.height;
     objc2_app_kit::NSScreen::screens(mtm)
         .iter()

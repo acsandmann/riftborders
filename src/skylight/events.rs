@@ -1,7 +1,7 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use objc2_core_foundation::CFRunLoop;
+use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback,
     CGDisplayRemoveReconfigurationCallback, CGError,
@@ -18,45 +18,105 @@ pub const INVALIDATE: u32 = 16;
 pub const OVERVIEW: u32 = 32;
 pub const RESCAN: u32 = 64;
 pub const MEMBERSHIP: u32 = 128;
-pub static TRACKED: AtomicU32 = AtomicU32::new(0);
+static MOTION: AtomicU64 = AtomicU64::new(0);
+const TRACK_INACTIVE: u64 = 1 << 32;
 pub static SLEEPING: AtomicBool = AtomicBool::new(false);
 pub static TRACE: AtomicBool = AtomicBool::new(false);
-pub static MULTI: AtomicBool = AtomicBool::new(false);
 pub const DESTROYED: u32 = 1 << 8;
 pub const CREATED: u32 = 1 << 9;
+pub const REPLACED: u32 = 1 << 15;
 pub const REMOVED: u32 = 1 << 17;
+const MAX_PENDING_WINDOWS: usize = 1024;
 
-struct Pending {
-    dirty: u32,
-    windows: Vec<(u32, u32)>,
+pub const LOST_LIFECYCLE: u32 = 1 << 10;
+pub const RESIZED: u32 = 1 << 12;
+
+#[derive(Default)]
+pub struct Changes {
+    pub desktop: u32,
+    pub windows: Vec<WindowChange>,
 }
-static PENDING: std::sync::Mutex<Pending> = std::sync::Mutex::new(Pending {
-    dirty: FOCUS | OVERVIEW | RESCAN,
+
+#[derive(Clone, Copy)]
+pub struct WindowChange {
+    pub id: u32,
+    pub flags: u32,
+}
+
+impl Changes {
+    pub fn receive(&mut self) {
+        self.windows.clear();
+        loop {
+            let mut pending = PENDING.lock().unwrap();
+            if pending.desktop != 0 || !pending.windows.is_empty() {
+                std::mem::swap(self, &mut pending);
+                pending.desktop = 0;
+                return;
+            }
+            drop(pending);
+            objc2::rc::autoreleasepool(|_| {
+                CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, f64::MAX, true)
+            });
+        }
+    }
+
+    fn push(&mut self, change: WindowChange) {
+        let WindowChange { id, flags } = change;
+        let index = match self.index(id) {
+            Ok(index) => {
+                let old = &mut self.windows[index].flags;
+                if flags & DESTROYED != 0 {
+                    *old = 0;
+                } else if flags & REMOVED != 0 {
+                    *old &= !CREATED;
+                } else if flags & CREATED != 0 && *old & DESTROYED != 0 {
+                    *old |= REPLACED;
+                }
+                *old |= flags;
+                return;
+            }
+            Err(index) => index,
+        };
+        if self.windows.len() < MAX_PENDING_WINDOWS {
+            self.windows.insert(index, change);
+        } else {
+            self.desktop |= DESKTOP_CHANGED;
+            if flags & DESTROYED != 0 {
+                // Preserve close evidence before reconstructible window updates.
+                if let Some(replace) =
+                    self.windows.iter().rposition(|event| event.flags & DESTROYED == 0)
+                {
+                    self.windows.remove(replace);
+                    self.push(change);
+                } else {
+                    self.desktop |= LOST_LIFECYCLE;
+                }
+            }
+        }
+    }
+
+    fn index(&self, id: u32) -> Result<usize, usize> {
+        self.windows.binary_search_by_key(&id, |event| event.id)
+    }
+
+    pub fn window_flags(&self, id: u32) -> u32 {
+        self.index(id).map_or(0, |index| self.windows[index].flags)
+    }
+
+    pub fn any(&self, flags: u32) -> bool { self.desktop & flags != 0 }
+}
+
+static PENDING: std::sync::Mutex<Changes> = std::sync::Mutex::new(Changes {
+    desktop: FOCUS | OVERVIEW | RESCAN,
     windows: Vec::new(),
 });
 
-pub fn take_pending(windows: &mut Vec<(u32, u32)>) -> u32 {
+fn enqueue(bits: u32, window: Option<WindowChange>) {
     let mut pending = PENDING.lock().unwrap();
-    std::mem::swap(windows, &mut pending.windows);
-    std::mem::take(&mut pending.dirty)
-}
-
-fn enqueue(bits: u32, window: Option<(u32, u32)>) {
-    let mut pending = PENDING.lock().unwrap();
-    let wake = pending.dirty == 0 && pending.windows.is_empty();
-    pending.dirty |= bits;
-    if let Some((id, flags)) = window.filter(|&(id, flags)| id != 0 && flags != 0) {
-        if let Some(slot) = pending.windows.iter_mut().find(|slot| slot.0 == id) {
-            // Preserve the final lifecycle event instead of losing its order in a bitwise OR.
-            if flags & (DESTROYED | REMOVED) != 0 {
-                slot.1 &= !CREATED;
-            }
-            slot.1 |= flags;
-        } else if pending.windows.len() < 1024 {
-            pending.windows.push((id, flags));
-        } else {
-            pending.dirty |= FOCUS | OVERVIEW | RESCAN | ORDER;
-        }
+    let wake = pending.desktop == 0 && pending.windows.is_empty();
+    pending.desktop |= bits;
+    if let Some(window) = window {
+        pending.push(window);
     }
     // A native callback can run inside a Mach-port drain. Post a main-queue
     // source so the outer event pump always returns to process this batch.
@@ -67,74 +127,89 @@ fn enqueue(bits: u32, window: Option<(u32, u32)>) {
 
 pub fn request(bits: u32) { enqueue(bits, None); }
 
-// Global 1325/1326 observe WindowManager backdrops; connection-local
-// subscriptions miss them. 1508/1401 report application focus and active Space.
-// Local WM events 1334/1335 alone miss ordinary application focus changes.
-// Generic window updates (723) also fire during movement. Focus is tracked
-// through front-application, ordering, and window lifecycle notifications.
-const EVENTS: &[u32] = &[
-    102, 103, 804, 806, 807, 808, 811, 815, 816, 1322, 1325, 1326, 1329, 1334, 1335, 1401, 1508,
-];
-fn event_window(event: u32, bytes: &[u8]) -> Option<u32> {
-    let offset = match event {
-        804..=816 | 1322 => 0,
-        1325 | 1326 => 8,
-        _ => return None,
-    };
-    Some(u32::from_ne_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+const DESKTOP_CHANGED: u32 = FOCUS | ORDER | OVERVIEW | RESCAN;
+const WOKE: u32 = DESKTOP_CHANGED | DISPLAYS_CHANGED | INVALIDATE;
+const SLEEP: u32 = 102;
+const WAKE: u32 = 103;
+const REORDER: u32 = 808;
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Local,
+    Global,
+    RequiredLocal,
+    RequiredGlobal,
 }
-// Keep both callback ABIs; the actual event handler does not depend on the connection.
-extern "C" fn callback(event: u32, data: *mut c_void, len: usize, ctx: *mut c_void, _cid: i32) {
-    global_callback(event, data, len, ctx);
+
+// Table order determines the status capability mask. Payload offsets are in bytes.
+struct Notice(u32, Scope, Option<usize>, u32);
+static NOTICES: &[Notice] = &{
+    use Scope::*;
+    [
+        Notice(SLEEP, Local, None, FOCUS),
+        Notice(WAKE, Local, None, WOKE),
+        Notice(804, RequiredLocal, Some(0), MEMBERSHIP | DESTROYED),
+        Notice(806, RequiredLocal, Some(0), GEOMETRY),
+        Notice(807, RequiredLocal, Some(0), GEOMETRY | RESIZED),
+        Notice(REORDER, RequiredLocal, Some(0), ORDER),
+        Notice(811, Local, Some(0), ORDER),
+        Notice(815, RequiredLocal, Some(0), MEMBERSHIP),
+        Notice(816, RequiredLocal, Some(0), MEMBERSHIP),
+        Notice(1322, Global, Some(0), FOCUS),
+        Notice(1325, RequiredGlobal, Some(8), CREATED | MEMBERSHIP),
+        Notice(1326, RequiredGlobal, Some(8), REMOVED | MEMBERSHIP),
+        Notice(1329, Local, None, DESKTOP_CHANGED),
+        Notice(1334, Local, None, FOCUS),
+        Notice(1335, Local, None, FOCUS),
+        Notice(1401, RequiredGlobal, None, DESKTOP_CHANGED),
+        Notice(1508, RequiredGlobal, None, FOCUS),
+    ]
+};
+
+fn window_id(offset: usize, bytes: &[u8]) -> Option<u32> {
+    let id = u32::from_ne_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+    (id != 0).then_some(id)
 }
-extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, _ctx: *mut c_void) {
-    let bytes = if data.is_null() {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len.min(12)) }
+
+// Connection-local and global registration use different callback ABIs.
+extern "C" fn callback(event: u32, data: *mut c_void, len: usize, context: *mut c_void, _: i32) {
+    global_callback(event, data, len, context);
+}
+
+extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, context: *mut c_void) {
+    let &Notice(_, _, offset, flags) = unsafe { &*context.cast::<Notice>() };
+    let Some(offset) = offset else {
+        if matches!(event, SLEEP | WAKE) {
+            SLEEPING.store(event == SLEEP, Ordering::Release);
+        }
+        return request(flags);
     };
-    let wid = event_window(event, bytes);
-    if wid.is_some_and(is_own) {
+    let id = (!data.is_null() && len >= offset + 4)
+        .then(|| unsafe { std::slice::from_raw_parts(data.cast::<u8>(), offset + 4) })
+        .and_then(|bytes| window_id(offset, bytes));
+    let Some(id) = id else {
+        return match flags {
+            FOCUS => request(FOCUS),
+            _ if flags & GEOMETRY != 0 => (),
+            _ if flags & DESTROYED != 0 => request(DESKTOP_CHANGED | LOST_LIFECYCLE),
+            _ => request(DESKTOP_CHANGED),
+        };
+    };
+    let motion = MOTION.load(Ordering::Relaxed);
+    let focused = id == motion as u32;
+    if flags & GEOMETRY != 0 && !focused && motion & TRACK_INACTIVE == 0 || is_own(id) {
         return;
     }
-    let multi = MULTI.load(Ordering::Relaxed);
-    let tracked = wid == Some(TRACKED.load(Ordering::Relaxed));
-    let (bits, flags) = match event {
-        102 | 103 => {
-            SLEEPING.store(event == 102, Ordering::Release);
-            (
-                if event == 102 {
-                    FOCUS
-                } else {
-                    FOCUS | ORDER | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN
-                },
-                0,
-            )
-        }
-        804 | 1326 => (
-            if tracked { FOCUS } else { 0 },
-            MEMBERSHIP | if event == 804 { DESTROYED } else { REMOVED },
-        ),
-        806 | 807 if multi || tracked => (0, GEOMETRY),
-        // Raising the focused window only invalidates its overlay's order.
-        808 => (if tracked { 0 } else { FOCUS }, ORDER),
-        811 => (0, ORDER),
-        815 | 816 => (if tracked { FOCUS } else { 0 }, MEMBERSHIP),
-        1325 => (0, CREATED | MEMBERSHIP),
-        1329 | 1401 => (FOCUS | ORDER | OVERVIEW | RESCAN, 0),
-        1322 | 1334 | 1335 | 1508 => (FOCUS, 0),
-        _ => return,
-    };
     if TRACE.load(Ordering::Relaxed) {
-        eprintln!("event={event} wid={wid:?}");
+        eprintln!("event={event} wid={id}");
     }
-    match wid {
-        None if flags != 0 => request(bits | RESCAN | FOCUS | OVERVIEW),
-        _ if bits != 0 || flags != 0 => enqueue(bits, wid.map(|id| (id, flags))),
-        _ => {}
+    if flags == FOCUS {
+        return request(FOCUS);
     }
+    // Raising the focused window only invalidates its overlay's order.
+    let refocus =
+        event == REORDER && !focused || focused && flags & MEMBERSHIP != 0 && flags & CREATED == 0;
+    enqueue(if refocus { FOCUS } else { 0 }, Some(WindowChange { id, flags }));
 }
 
 unsafe extern "C-unwind" fn display_changed(
@@ -143,28 +218,48 @@ unsafe extern "C-unwind" fn display_changed(
     _: *mut c_void,
 ) {
     // A position-only move queued with the previous display seed may be discarded.
-    request(FOCUS | DISPLAYS_CHANGED | INVALIDATE | OVERVIEW | RESCAN);
+    request(WOKE);
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn notification_payload_boundaries() {
-        assert_eq!(super::event_window(806, &[42, 0, 0, 0]), Some(42));
-        assert_eq!(
-            super::event_window(1326, &[0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0]),
-            Some(42)
-        );
-        for len in 0..12 {
-            assert_eq!(super::event_window(1325, &[0; 12][..len]), None);
-        }
-        assert_eq!(super::event_window(807, &[0; 3]), None);
-        assert_eq!(super::event_window(1204, &[0; 12]), None);
+#[test]
+fn notification_payload_boundaries() {
+    let decode = |id, bytes: &[u8]| {
+        let offset = NOTICES.iter().find(|event| event.0 == id)?.2?;
+        window_id(offset, bytes)
+    };
+    let mut payload = [0; 12];
+    payload[8..].copy_from_slice(&42u32.to_ne_bytes());
+    assert_eq!(decode(806, &42u32.to_ne_bytes()), Some(42));
+    assert_eq!(decode(1326, &payload), Some(42));
+    for len in 0..12 {
+        assert_eq!(decode(1325, &payload[..len]), None);
     }
+    assert_eq!(decode(807, &[0; 3]), None);
+    assert_eq!(decode(1204, &payload), None);
+}
+
+#[cfg(test)]
+#[test]
+fn reused_id_survives_a_space_removal_after_creation() {
+    let mut changes = Changes::default();
+    for flags in [DESTROYED, CREATED, REMOVED] {
+        changes.push(WindowChange {
+            id: 42,
+            flags: flags | MEMBERSHIP,
+        });
+    }
+    let [change] = changes.windows.as_slice() else {
+        panic!("expected a single reconciliation")
+    };
+    assert_eq!(
+        change.flags & (DESTROYED | CREATED | REMOVED | REPLACED),
+        DESTROYED | REMOVED | REPLACED
+    );
 }
 
 unsafe extern "C-unwind" fn drain_events(
-    _: *mut objc2_core_foundation::CFMachPort,
+    _: *mut CFMachPort,
     _: *mut c_void,
     _: isize,
     _: *mut c_void,
@@ -172,47 +267,48 @@ unsafe extern "C-unwind" fn drain_events(
     // Dequeuing native events also delivers connection notification callbacks.
     while unsafe { SLEventCreateNextEvent(*G_CONNECTION) }.is_some() {}
 }
-pub struct EventPort(objc2_core_foundation::CFRetained<objc2_core_foundation::CFMachPort>);
+
+pub struct EventPort(CFRetained<CFMachPort>);
+
 impl EventPort {
     pub fn new(runloop: &CFRunLoop) -> crate::Result<Self> {
-        use objc2_core_foundation::*;
         let mut port = 0;
         if unsafe { SLSGetEventPort(*G_CONNECTION, &mut port) } != 0 {
             return Err("SkyLight event port unavailable".into());
         }
-        let mut free = 0;
-        let port = unsafe {
-            CFMachPort::with_port(None, port, Some(drain_events), std::ptr::null_mut(), &mut free)
-        }
-        .ok_or("cannot wrap SkyLight event port")?;
-        let source =
-            CFMachPort::new_run_loop_source(None, Some(&port), 0).ok_or("SkyLight event source")?;
-        unsafe {
-            runloop.add_source(Some(&source), kCFRunLoopCommonModes);
-        }
-        Ok(Self(port))
+        let raw = unsafe {
+            CFMachPort::with_port(None, port, Some(drain_events), std::ptr::null_mut(), &mut 0)
+        };
+        let port = Self(raw.ok_or("cannot wrap SkyLight event port")?);
+        let source = CFMachPort::new_run_loop_source(None, Some(&port.0), 0)
+            .ok_or("SkyLight event source unavailable")?;
+        unsafe { runloop.add_source(Some(&source), kCFRunLoopCommonModes) };
+        Ok(port)
     }
 }
+
 impl Drop for EventPort {
     fn drop(&mut self) { self.0.invalidate(); }
 }
 
-fn subscription(event: u32, register: bool) -> i32 {
+fn subscription(notice: &'static Notice, register: bool) -> i32 {
+    let &Notice(id, scope, ..) = notice;
+    let context = std::ptr::from_ref(notice).cast_mut().cast();
     unsafe {
-        if matches!(event, 1322 | 1325 | 1326 | 1401 | 1508) {
+        if matches!(scope, Scope::Global | Scope::RequiredGlobal) {
             let call = if register {
                 SLSRegisterNotifyProc
             } else {
                 SLSRemoveNotifyProc
             };
-            call(global_callback, event, std::ptr::null_mut())
+            call(global_callback, id, context)
         } else {
             let call = if register {
                 SLSRegisterConnectionNotifyProc
             } else {
                 SLSRemoveConnectionNotifyProc
             };
-            call(*G_CONNECTION, callback, event, std::ptr::null_mut())
+            call(*G_CONNECTION, callback, id, context)
         }
     }
 }
@@ -222,29 +318,30 @@ pub struct Notifications {
     registered: u32,
     display: bool,
     tracked: Vec<u32>,
+    next: Vec<u32>,
+    seen: std::collections::HashSet<u32>,
 }
 impl Notifications {
     pub fn new() -> crate::Result<Self> {
         let mut guard = Self::default();
-        for (index, &event) in EVENTS.iter().enumerate() {
+        let mut sleep = 0;
+        for (index, event) in NOTICES.iter().enumerate() {
+            let bit = 1 << index;
+            if matches!(event.0, SLEEP | WAKE) {
+                sleep |= bit;
+            }
             let status = subscription(event, true);
             if status == 0 {
-                guard.registered |= 1 << index;
-            } else if matches!(
-                event,
-                804 | 806 | 807 | 808 | 815 | 816 | 1325 | 1326 | 1401 | 1508
-            ) {
-                return Err(format!("required notification {event} unavailable ({status})").into());
+                guard.registered |= bit;
+            } else if matches!(event.1, Scope::RequiredLocal | Scope::RequiredGlobal) {
+                return Err(
+                    format!("required notification {} unavailable ({status})", event.0).into(),
+                );
             }
         }
         // Never suppress sleep without the matching wake notification.
-        if guard.registered & 3 != 3 {
-            for (i, &event) in EVENTS[..2].iter().enumerate() {
-                if guard.registered & (1 << i) != 0 {
-                    subscription(event, false);
-                }
-            }
-            guard.registered &= !3;
+        if guard.registered & sleep != sleep {
+            guard.unregister(sleep);
         }
         if unsafe {
             CGDisplayRegisterReconfigurationCallback(Some(display_changed), std::ptr::null_mut())
@@ -263,27 +360,38 @@ impl Notifications {
     pub fn track(
         &mut self,
         focus: Option<u32>,
+        inactive: bool,
         ids: impl Iterator<Item = u32>,
-        windows: &mut Vec<u32>,
     ) -> bool {
-        TRACKED.store(focus.unwrap_or(0), Ordering::Release);
-        windows.clear();
-        if focus.is_some() {
-            let mut seen = std::collections::HashSet::new();
-            windows.extend(ids.filter(|&id| id != 0 && seen.insert(id)).take(1024));
+        let scope = if inactive { TRACK_INACTIVE } else { 0 };
+        MOTION.store(scope | u64::from(focus.unwrap_or(0)), Ordering::Release);
+        self.next.clear();
+        self.seen.clear();
+        self.next.extend(ids.filter(|&id| self.seen.insert(id)).take(1024));
+        self.next.sort_unstable();
+        if self.tracked != self.next {
+            let status = unsafe {
+                SLSRequestNotificationsForWindows(
+                    *G_CONNECTION,
+                    self.next.as_ptr(),
+                    self.next.len() as i32,
+                )
+            };
+            if status != 0 {
+                return false;
+            }
+            std::mem::swap(&mut self.tracked, &mut self.next);
         }
-        windows.sort_unstable();
-        if self.tracked == *windows {
-            return true;
-        }
-        let status = unsafe {
-            SLSRequestNotificationsForWindows(*G_CONNECTION, windows.as_ptr(), windows.len() as i32)
-        };
-        if status != 0 {
-            return false;
-        }
-        std::mem::swap(&mut self.tracked, windows);
         true
+    }
+
+    fn unregister(&mut self, mask: u32) {
+        for (i, event) in NOTICES.iter().enumerate() {
+            if self.registered & mask & (1 << i) != 0 {
+                subscription(event, false);
+            }
+        }
+        self.registered &= !mask;
     }
 }
 impl Drop for Notifications {
@@ -294,10 +402,6 @@ impl Drop for Notifications {
             }
             SLSRequestNotificationsForWindows(*G_CONNECTION, std::ptr::null(), 0);
         }
-        for (i, &event) in EVENTS.iter().enumerate() {
-            if self.registered & (1 << i) != 0 {
-                subscription(event, false);
-            }
-        }
+        self.unregister(u32::MAX);
     }
 }

@@ -10,9 +10,9 @@ use dispatch2::{
 use super::{COMMAND, STOP};
 use crate::skylight::request;
 
-pub struct Watch([DispatchRetained<DispatchSource>; 3]);
+pub struct CommandSources([DispatchRetained<DispatchSource>; 3]);
 
-impl Watch {
+impl CommandSources {
     pub fn new(socket: OwnedFd) -> Self {
         let source = |kind: &dispatch_source_type_s, handle, callback| {
             let source = unsafe {
@@ -47,7 +47,7 @@ impl Watch {
     }
 }
 
-impl Drop for Watch {
+impl Drop for CommandSources {
     fn drop(&mut self) {
         for source in &self.0 {
             source.cancel();

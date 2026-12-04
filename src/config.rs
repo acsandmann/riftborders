@@ -5,33 +5,44 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub use paint::Paint;
+use paint::Paint;
+pub use paint::RenderPaint;
 use serde::Deserialize;
+use toml::Value;
 
 use crate::Result;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Placement {
-    #[default]
     Outside,
     Center,
     Inside,
 }
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum CornerRadius {
-    Fixed(f64),
-    Mode(RadiusMode),
+
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+    active: Paint,
+    inactive: Paint,
+    pub background: u32,
+    pub width: f64,
+    pub radius: Option<f64>,
+    pub placement: Placement,
+    pub below: bool,
+    pub hidpi: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum RadiusMode {
-    Auto,
+impl Style {
+    pub fn paint(self, focused: bool) -> RenderPaint {
+        if focused { self.active } else { self.inactive }.resolve()
+    }
+
+    pub fn draws(self, paint: RenderPaint) -> bool {
+        paint.visible() || (self.below && self.background >> 24 != 0)
+    }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Config {
     pub style: Style,
     pub exclude_apps: Vec<String>,
@@ -41,18 +52,19 @@ pub struct Config {
     pub blacklist: Vec<String>,
     pub whitelist: Vec<String>,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             style: Style {
-                active: Some(Paint::Solid(0xff39a7ff)),
-                inactive: Some(Paint::default()),
-                width: Some(3.),
-                corner_radius: Some(CornerRadius::Mode(RadiusMode::Auto)),
-                placement: Some(Placement::Center),
-                order: Some(Order::Above),
-                background: Some(Solid(0)),
-                hidpi: Some(true),
+                active: Paint::Fixed(RenderPaint::Solid(0xff39a7ff)),
+                inactive: Paint::Fixed(RenderPaint::Solid(0)),
+                width: 3.,
+                radius: None,
+                placement: Placement::Center,
+                below: false,
+                background: 0,
+                hidpi: true,
             },
             exclude_apps: Vec::new(),
             enabled: true,
@@ -63,112 +75,56 @@ impl Default for Config {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Style {
-    #[serde(rename = "color", alias = "active_color")]
-    active: Option<Paint>,
-    #[serde(rename = "inactive_color")]
-    inactive: Option<Paint>,
-    #[serde(rename = "background_color")]
-    background: Option<Solid>,
-    width: Option<f64>,
-    corner_radius: Option<CornerRadius>,
-    placement: Option<Placement>,
-    order: Option<Order>,
-    hidpi: Option<bool>,
+
+fn number(value: &Value, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
+    let number = value.as_float().or_else(|| value.as_integer().map(|n| n as f64));
+    number.filter(|number| range.contains(number)).ok_or_else(|| {
+        format!("expected a number from {} to {}", range.start(), range.end()).into()
+    })
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum Order {
-    Above,
-    Below,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-struct Solid(#[serde(deserialize_with = "paint::solid")] u32);
+pub type StylePatch = toml::Table;
 
 impl Style {
-    pub fn resolve(self, base: Self) -> Self {
-        Self {
-            active: self.active.or(base.active),
-            inactive: self.inactive.or(base.inactive),
-            background: self.background.or(base.background),
-            width: self.width.or(base.width),
-            corner_radius: self.corner_radius.or(base.corner_radius),
-            placement: self.placement.or(base.placement),
-            order: self.order.or(base.order),
-            hidpi: self.hidpi.or(base.hidpi),
+    pub fn patched(mut self, patch: &StylePatch) -> Result<Self> {
+        for (key, value) in patch {
+            self.apply(key, value)?;
         }
+        Ok(self)
     }
 
-    pub fn width(self) -> f64 { self.width.unwrap_or(3.) }
-
-    pub fn radius(self) -> Option<f64> {
-        if let Some(CornerRadius::Fixed(n)) = self.corner_radius {
-            Some(n)
-        } else {
-            None
+    fn apply(&mut self, key: &str, value: &Value) -> Result<()> {
+        match key {
+            "color" => self.active = Paint::parse(as_string(value)?)?,
+            "inactive_color" => self.inactive = Paint::parse(as_string(value)?)?,
+            "background_color" => self.background = paint::argb(as_string(value)?)?,
+            "width" => self.width = number(value, 0.1..=100.)?,
+            "corner_radius" if value.as_str() == Some("auto") => self.radius = None,
+            "corner_radius" => self.radius = Some(number(value, 0. ..=500.)?),
+            "placement" => self.placement = Placement::deserialize(value.clone())?,
+            "order" => {
+                self.below = match as_string(value)? {
+                    "above" => false,
+                    "below" => true,
+                    _ => return Err("expected above or below".into()),
+                }
+            }
+            "hidpi" => self.hidpi = value.as_bool().ok_or("hidpi expects a boolean")?,
+            _ => return Err(format!("unknown style setting {key}").into()),
         }
-    }
-
-    pub fn placement(self) -> Placement { self.placement.unwrap_or(Placement::Center) }
-
-    pub fn hidpi(self) -> bool { self.hidpi.unwrap_or(true) }
-
-    pub fn below(self) -> bool { self.order == Some(Order::Below) }
-
-    pub fn background(self) -> u32 { self.background.map_or(0, |c| c.0) }
-
-    pub fn paint(self, focused: bool) -> Paint {
-        (if focused {
-            self.active.unwrap_or(Paint::Solid(0xff39a7ff))
-        } else {
-            self.inactive.unwrap_or_default()
-        })
-        .resolved()
-    }
-
-    pub fn draws(self, focused: bool) -> bool {
-        self.paint(focused).visible() || (self.below() && self.background() >> 24 != 0)
+        Ok(())
     }
 }
 
-pub struct Update {
-    pub window: Option<u32>,
-    pub style: Style,
+fn as_string(value: &Value) -> Result<&str> { Ok(value.as_str().ok_or("expected a string")?) }
+
+pub enum Update {
+    Global(toml::Table),
+    Window(u32, StylePatch),
 }
 
-impl Config {
-    pub fn filters_apps(&self) -> bool {
-        !(self.exclude_apps.is_empty() && self.blacklist.is_empty() && self.whitelist.is_empty())
-    }
-
-    fn janky() -> Self {
-        Self {
-            style: Style {
-                active: Some(Paint::Solid(0xffe1e3e4)),
-                width: Some(4.),
-                hidpi: Some(false),
-                order: Some(Order::Below),
-                placement: Some(Placement::Outside),
-                ..Style::default()
-            },
-            ax_focus: crate::skylight::ax_trusted(),
-            ..Self::default()
-        }
-    }
-
-    #[cfg(test)]
-    pub fn parse(text: &str) -> Result<Self> {
-        let mut config = Self::default();
-        config.update(toml::from_str(text)?, None)?;
-        Ok(config)
-    }
-
-    pub fn apply<'a>(&mut self, args: impl IntoIterator<Item = &'a str>) -> Result<Update> {
-        use toml::Value;
+impl Update {
+    pub fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Self> {
         let mut window = None;
         let mut settings = toml::Table::new();
         for arg in args {
@@ -177,77 +133,97 @@ impl Config {
                 window = Some(std::num::NonZeroU32::try_from(value.parse::<u32>()?)?.get());
                 continue;
             }
-            let (key, value) = match key {
-                "active_color" => ("color", Value::String(value.into())),
-                "style" | "corner_radius" => ("corner_radius", match value {
-                    "round" | "auto" => Value::String("auto".into()),
-                    "square" => Value::Float(0.),
-                    "uniform" => Value::Float(9.),
-                    _ if key == "corner_radius" => Value::Float(value.parse()?),
-                    _ => return Err("expected round, square or uniform".into()),
-                }),
-                "width" => (key, Value::Float(value.parse()?)),
-                "ax_focus" | "enabled" | "suppress_maximized" | "hidpi" => (
-                    key,
+            let value = match (key, value) {
+                ("style" | "corner_radius", "round" | "auto") => Value::String("auto".into()),
+                ("style" | "corner_radius", "square") => Value::Float(0.),
+                ("style" | "corner_radius", "uniform") => Value::Float(9.),
+                ("style", _) => return Err("expected round, square or uniform".into()),
+                ("width" | "corner_radius", value) => Value::Float(value.parse()?),
+                ("ax_focus" | "enabled" | "suppress_maximized" | "hidpi", value) => {
                     Value::Boolean(match value {
                         "on" | "true" => true,
                         "off" | "false" => false,
                         _ => return Err("expected on or off".into()),
-                    }),
+                    })
+                }
+                ("exclude_apps" | "blacklist" | "whitelist", value) => Value::Array(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.into()))
+                        .collect(),
                 ),
-                "exclude_apps" | "blacklist" | "whitelist" => (
-                    key,
-                    Value::Array(
-                        value
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| Value::String(s.into()))
-                            .collect(),
-                    ),
-                ),
-                // Unknown keys are rejected by the shared TOML decoder.
-                _ => (key, Value::String(value.into())),
+                (_, value) => Value::String(value.into()),
+            };
+            let key = match key {
+                "active_color" => "color",
+                "style" => "corner_radius",
+                key => key,
             };
             settings.insert(key.to_owned(), value);
         }
-        self.update(settings, window)
+        match window {
+            Some(_) if settings.is_empty() => Err("apply-to requires a style option".into()),
+            Some(id) => Ok(Self::Window(id, settings)),
+            None => Ok(Self::Global(settings)),
+        }
+    }
+}
+
+impl Config {
+    pub fn filters_apps(&self) -> bool {
+        !(self.exclude_apps.is_empty() && self.blacklist.is_empty() && self.whitelist.is_empty())
     }
 
-    fn update(&mut self, mut table: toml::Table, window: Option<u32>) -> Result<Update> {
-        let mut next = None;
-        // One list defines the global-only keys and their typed decoding. Unknown keys still go to Style.
-        macro_rules! globals {
-            ($($field:ident),+ $(,)?) => { $(
-                if let Some(value) = table.remove(stringify!($field)) {
-                    next.get_or_insert_with(|| self.clone()).$field = value.try_into()?;
-                }
-            )+ };
-        }
-        globals!(
-            enabled,
-            ax_focus,
-            suppress_maximized,
-            exclude_apps,
-            blacklist,
-            whitelist
-        );
-        let style: Style = toml::Value::Table(table).try_into()?;
-        let resolved = style.resolve(self.style);
-        if !(0.1..=100.).contains(&resolved.width())
-            || resolved.radius().is_some_and(|r| !(0. ..=500.).contains(&r))
+    fn janky() -> Self {
+        let mut config = Self::default();
+        config.style.active = Paint::Fixed(RenderPaint::Solid(0xffe1e3e4));
+        config.style.width = 4.;
+        config.style.hidpi = false;
+        config.style.below = true;
+        config.style.placement = Placement::Outside;
+        config.ax_focus = crate::skylight::ax_trusted();
+        config
+    }
+
+    pub fn apply(&mut self, mut settings: toml::Table) -> Result<()> {
+        if let Some(color) = settings.remove("active_color")
+            && settings.insert("color".into(), color).is_some()
         {
-            return Err("width must be 0.1–100 and corner_radius 0–500 or auto".into());
+            return Err("duplicate active color".into());
         }
-        if window.is_none() {
-            if let Some(next) = next {
-                *self = next;
+        let mut style = self.style;
+        let (mut enabled, mut ax_focus, mut suppress_maximized) =
+            (self.enabled, self.ax_focus, self.suppress_maximized);
+        let (mut exclude_apps, mut blacklist, mut whitelist) = (None, None, None);
+        for (key, value) in settings {
+            match key.as_str() {
+                "enabled" => enabled = value.try_into()?,
+                "ax_focus" => ax_focus = value.try_into()?,
+                "suppress_maximized" => suppress_maximized = value.try_into()?,
+                "exclude_apps" => exclude_apps = Some(value.try_into()?),
+                "blacklist" => blacklist = Some(value.try_into()?),
+                "whitelist" => whitelist = Some(value.try_into()?),
+                _ => style.apply(&key, &value)?,
             }
-            self.style = resolved;
-        } else if next.is_some() {
-            return Err("apply-to only accepts style options".into());
         }
-        Ok(Update { window, style })
+        self.style = style;
+        [self.enabled, self.ax_focus, self.suppress_maximized] =
+            [enabled, ax_focus, suppress_maximized];
+        for (list, change) in [
+            &mut self.exclude_apps,
+            &mut self.blacklist,
+            &mut self.whitelist,
+        ]
+        .into_iter()
+        .zip([exclude_apps, blacklist, whitelist])
+        {
+            if let Some(change) = change {
+                *list = change;
+            }
+        }
+        Ok(())
     }
 
     pub fn path(home: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
@@ -262,6 +238,9 @@ impl Config {
     }
 
     pub fn read(path: &Path, explicit: bool, args: &[String], legacy: bool) -> Result<Self> {
+        let Update::Global(startup) = Update::parse(args.iter().map(String::as_str))? else {
+            return Err("apply-to requires a running RiftBorders instance".into());
+        };
         let mut config = if legacy {
             Self::janky()
         } else {
@@ -277,14 +256,12 @@ impl Config {
                 if text.len() > 65536 {
                     return Err("configuration exceeds 64 KiB".into());
                 }
-                config.update(toml::from_str(&text)?, None)?;
+                config.apply(toml::from_str(&text)?)?;
             }
             Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        if config.apply(args.iter().map(String::as_str))?.window.is_some() {
-            return Err("apply-to requires a running RiftBorders instance".into());
-        }
+        config.apply(startup)?;
         Ok(config)
     }
 }
@@ -292,30 +269,50 @@ impl Config {
 #[cfg(test)]
 #[test]
 fn config_contract() {
-    let c = Config::parse("color = '#ff000080'\nwidth = 4").unwrap();
-    assert_eq!(c.style.paint(true), Paint::Solid(0x80ff0000));
+    let mut config = Config::default();
+    let parse = |text: &str| toml::from_str(text).unwrap();
+    config.apply(parse("color = '#ff000080'\nwidth = 4")).unwrap();
+    assert_eq!(config.style.paint(true), RenderPaint::Solid(0x80ff0000));
+    for color in [
+        "gradient(top_left=#112233,bottom_right=#445566)",
+        "gradient(bottom_right=#445566,top_left=#112233)",
+    ] {
+        config.apply(parse(&format!("active_color = '{color}'"))).unwrap();
+        assert_eq!(config.style.paint(true), RenderPaint::Gradient {
+            left: 0xff112233,
+            right: 0xff445566,
+            descending: true,
+        });
+    }
     for text in [
         "width = -1",
         "width = nan",
+        "corner_radius = inf",
         "color = '#oops'",
+        "color = 'gradient(top_left=#112233,top_right=#445566)'",
         "unknown = 1",
     ] {
-        assert!(Config::parse(text).is_err());
+        assert!(config.apply(parse(text)).is_err(), "{text}");
     }
 }
 
 #[cfg(test)]
 #[test]
 fn per_window_style_changes_compose_and_inherit_global_updates() {
-    let mut changed = Config::default();
-    let width = changed.apply(["apply-to=123", "width=8"]).unwrap();
-    let color = changed.apply(["apply-to=123", "color=#ff0000"]).unwrap();
-    assert_eq!(width.window, color.window);
-    let styles = color.style.resolve(width.style);
-    let global = Config::parse("width = 4\norder = 'below'\nhidpi = false").unwrap();
-    let resolved = styles.resolve(global.style);
-    assert_eq!(resolved.width(), 8.);
-    assert_eq!(resolved.paint(true), Paint::Solid(0xffff0000));
-    assert!(resolved.below());
-    assert!(!resolved.hidpi());
+    let Update::Window(123, mut patch) = Update::parse(["apply-to=123", "width=8"]).unwrap() else {
+        panic!("expected window patch");
+    };
+    let Update::Window(123, color) = Update::parse(["apply-to=123", "color=#ff0000"]).unwrap()
+    else {
+        panic!("expected window patch");
+    };
+    let mut global = Config::default();
+    let file = "width = 4\norder = 'below'\nhidpi = false";
+    global.apply(toml::from_str(file).unwrap()).unwrap();
+    patch.extend(color);
+    let style = global.style.patched(&patch).unwrap();
+    assert_eq!(style.width, 8.);
+    assert_eq!(style.paint(true), RenderPaint::Solid(0xffff0000));
+    assert!(style.below);
+    assert!(!style.hidpi);
 }

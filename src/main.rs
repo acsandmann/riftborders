@@ -5,7 +5,9 @@ mod daemon;
 mod skylight;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use commands::Request;
 use config::Config;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -31,38 +33,49 @@ fn run() -> Result<()> {
             }
             "--janky" => legacy = true,
             "--config" => path = Some(PathBuf::from(args.next().ok_or("--config needs a path")?)),
-            "stop" | "reload" | "status" | "enable" | "disable" | "config" | "doctor"
-                if operation.is_none() =>
-            {
-                operation = Some(arg)
-            }
             _ if arg.contains('=') => options.push(arg),
-            _ => return Err(format!("unknown argument: {arg}").into()),
+            _ => {
+                let command = Request::named(&arg)
+                    .filter(|_| operation.is_none())
+                    .ok_or_else(|| format!("unknown argument: {arg}"))?;
+                operation = Some((command, arg));
+            }
         }
+    }
+    if operation.is_some() && (path.is_some() || !options.is_empty()) {
+        return Err("commands do not accept startup options".into());
     }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
     let directory = commands::directory(&home)?;
     let socket = directory.join("commands");
-    let reply = if let Some(op) = operation {
-        if path.is_some() || !options.is_empty() {
-            return Err("commands do not accept startup options".into());
-        }
-        match commands::send(&socket, &op, false)? {
+    let reply = if let Some((command, text)) = operation {
+        match commands::send(&socket, &text, Duration::ZERO)? {
             Some(reply) => reply,
-            None if op == "config" => format!(
-                "{:#?}",
-                Config::read(&Config::path(&home, None)?, false, &[], legacy)?
-            ),
-            None if op == "status" || op == "doctor" => "stopped".into(),
+            None if matches!(command, Request::Status) => "stopped".into(),
+            None if matches!(command, Request::Config) => {
+                let path = Config::path(&home, None)?;
+                format!("{:#?}", Config::read(&path, false, &[], legacy)?)
+            }
             None => return Err("RiftBorders is not running".into()),
         }
-    } else if let Some(_lock) = commands::instance_lock(&directory)? {
-        return daemon::run(&home, path.as_deref(), &options, socket, legacy);
     } else {
+        if let Some(_lock) = commands::instance_lock(&directory)? {
+            let explicit = path.is_some();
+            let path = Config::path(&home, path.as_deref())?;
+            return daemon::run(
+                daemon::ConfigSource {
+                    path,
+                    explicit,
+                    options,
+                    legacy,
+                },
+                socket,
+            );
+        }
         if path.is_some() || options.is_empty() {
             return Err("RiftBorders is already running".into());
         }
-        commands::send(&socket, &options.join("\0"), true)?
+        commands::send(&socket, &options.join("\0"), Duration::from_millis(300))?
             .ok_or("daemon command socket unavailable")?
     };
     if !reply.is_empty() {

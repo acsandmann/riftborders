@@ -7,13 +7,21 @@ pub mod system;
 mod windows;
 
 pub use displays::{invalidate_displays, maximized, work_areas};
-pub use events::*;
+use events::SLEEPING;
+pub use events::{
+    CREATED, Changes, DESTROYED, DISPLAYS_CHANGED, EventPort, FOCUS, GEOMETRY, INVALIDATE,
+    LOST_LIFECYCLE, MEMBERSHIP, Notifications, ORDER, OVERVIEW, REMOVED, REPLACED, RESCAN, RESIZED,
+    TRACE, WindowChange, request,
+};
 pub use focus::{Focus, ax_trusted, focused};
 pub use mission_control::MissionControl;
 use objc2_core_foundation::{CGPoint, CGRect};
-pub use windows::*;
+pub use windows::{
+    DOCUMENT, IGNORE_CYCLE, STICKY, Spaces, move_to_space, onscreen_windows, owner_of,
+    refresh_target, visible_spaces, visible_window, visible_windows, window_exists,
+};
 
-pub fn move_overlay(id: u32, origin: CGPoint) -> bool {
+pub fn move_overlay_on_display_seed(id: u32, origin: CGPoint) -> bool {
     use std::sync::OnceLock;
 
     // This SkyLight entry point sends integer point coordinates to WindowServer
@@ -60,16 +68,15 @@ static OVERLAYS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Mutex::default);
 
 // Late destroy notifications are harmless: only real tracked targets can be retired.
 // Creation notifications can precede our local registration, so check ownership too.
-pub fn overlay_event(id: u32, flags: u32) -> bool {
-    is_own(id) || flags & CREATED != 0 && owner_of(id).is_some_and(own_connection)
+pub fn overlay_created(id: u32) -> bool {
+    is_own(id) || owner_of(id).is_some_and(is_daemon_connection)
 }
 
-pub(super) fn own_connection(owner: i32) -> bool {
+pub(super) fn is_daemon_connection(owner: i32) -> bool {
     owner == *ffi::G_CONNECTION || connection_pid(owner) == Some(unsafe { libc::getpid() })
 }
 pub(super) fn connection_pid(owner: i32) -> Option<i32> {
-    let mut pid = 0;
-    (unsafe { ffi::SLSConnectionGetPID(owner, &mut pid) } == 0).then_some(pid)
+    ffi::read(|pid| unsafe { ffi::SLSConnectionGetPID(owner, pid) })
 }
 fn process_name(pid: i32, bytes: &mut [u8]) -> Option<&[u8]> {
     let len = unsafe { libc::proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
@@ -77,13 +84,13 @@ fn process_name(pid: i32, bytes: &mut [u8]) -> Option<&[u8]> {
 }
 fn is_own(id: u32) -> bool { OVERLAYS.lock().unwrap().contains(&id) }
 
-pub struct OwnWindow(u32);
-impl OwnWindow {
+pub struct OverlayRegistration(u32);
+impl OverlayRegistration {
     pub fn new(id: u32) -> Self {
         OVERLAYS.lock().unwrap().insert(id);
         Self(id)
     }
 }
-impl Drop for OwnWindow {
+impl Drop for OverlayRegistration {
     fn drop(&mut self) { OVERLAYS.lock().unwrap().remove(&self.0); }
 }

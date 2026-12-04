@@ -1,6 +1,5 @@
 pub mod source;
-pub const COMMAND: u32 = 1 << 18;
-pub const STOP: u32 = 1 << 19;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -11,40 +10,32 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 
+pub const COMMAND: u32 = 1 << 18;
+pub const STOP: u32 = 1 << 19;
+
+pub enum Request {
+    Stop,
+    Reload,
+    Status,
+    Enable(bool),
+    Config,
+}
+
+impl Request {
+    pub fn named(text: &str) -> Option<Self> {
+        Some(match text {
+            "stop" => Self::Stop,
+            "reload" => Self::Reload,
+            "status" | "doctor" => Self::Status,
+            "enable" => Self::Enable(true),
+            "disable" => Self::Enable(false),
+            "config" => Self::Config,
+            _ => return None,
+        })
+    }
+}
+
 const LIMIT: usize = 16 * 1024;
-struct SocketPath(PathBuf);
-impl Drop for SocketPath {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
-}
-
-fn bind(path: &Path) -> Result<(UnixDatagram, SocketPath)> {
-    match path.symlink_metadata() {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
-        Ok(_) => return Err("socket path is occupied".into()),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let socket = UnixDatagram::bind(path)?;
-    let guard = SocketPath(path.to_owned());
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        let size = (LIMIT * 4) as libc::c_int;
-        if unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                option,
-                (&size as *const libc::c_int).cast(),
-                std::mem::size_of_val(&size) as _,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    Ok((socket, guard))
-}
-
 pub fn directory(home: &Path) -> Result<PathBuf> {
     let path = home.join("Library/Caches/git.acsandmann.riftborders");
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
@@ -70,34 +61,27 @@ pub fn instance_lock(directory: &Path) -> Result<Option<File>> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(Some(file));
     }
-    let error = io::Error::last_os_error();
-    if error.kind() == ErrorKind::WouldBlock {
-        Ok(None)
-    } else {
-        Err(error.into())
+    match io::Error::last_os_error() {
+        error if error.kind() == ErrorKind::WouldBlock => Ok(None),
+        error => Err(error.into()),
     }
 }
 
-pub fn send(path: &Path, message: &str, wait: bool) -> Result<Option<String>> {
+pub fn send(path: &Path, message: &str, startup_wait: Duration) -> Result<Option<String>> {
     if message.len() > LIMIT {
         return Err("command too large".into());
     }
-    if !wait && !path.try_exists()? {
-        return Ok(None);
-    }
-    let (socket, _client) = bind(&path.with_file_name(format!("c.{}", std::process::id())))?;
-    let deadline = Instant::now() + Duration::from_millis(300);
-    loop {
-        match socket.connect(path) {
-            Ok(()) => break,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-                if !wait || Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => return Err(e.into()),
+    let client = CommandSocket::bind(path.with_file_name(format!("c.{}", std::process::id())))?;
+    let socket = &client.socket;
+    let deadline = Instant::now() + startup_wait;
+    while let Err(error) = socket.connect(path) {
+        if !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
+            return Err(error.into());
         }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     socket.set_write_timeout(Some(Duration::from_secs(1)))?;
@@ -115,15 +99,38 @@ pub fn send(path: &Path, message: &str, wait: bool) -> Result<Option<String>> {
     }
 }
 
-pub struct Commands {
+pub struct CommandSocket {
     pub(crate) socket: UnixDatagram,
-    path: SocketPath,
+    path: PathBuf,
 }
-impl Commands {
-    pub fn new(path: PathBuf) -> Result<Self> {
-        let (socket, path) = bind(&path)?;
-        socket.set_nonblocking(true)?;
-        Ok(Self { socket, path })
+
+impl Drop for CommandSocket {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.path); }
+}
+
+impl CommandSocket {
+    pub fn bind(path: PathBuf) -> Result<Self> {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
+            Ok(_) => return Err("socket path is occupied".into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let bound = Self {
+            socket: UnixDatagram::bind(&path)?,
+            path,
+        };
+        fs::set_permissions(&bound.path, fs::Permissions::from_mode(0o600))?;
+        for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            let size = (LIMIT * 4) as libc::c_int;
+            let fd = bound.socket.as_raw_fd();
+            let value = std::ptr::from_ref(&size).cast();
+            let len = std::mem::size_of_val(&size) as _;
+            if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, option, value, len) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        Ok(bound)
     }
 
     pub fn serve(&self, command: impl FnOnce(&str) -> Result<String>) {
@@ -131,19 +138,29 @@ impl Commands {
         let Ok((count, from)) = self.socket.recv_from(&mut bytes) else {
             return;
         };
-        let Some(from) = from.as_pathname().filter(|p| p.parent() == self.path.0.parent()) else {
+        let Some(from) = from.as_pathname().filter(|p| p.parent() == self.path.parent()) else {
             return;
         };
-        let result = if count > LIMIT || count == 0 {
-            Err("invalid command length".into())
+        let result = (|| {
+            if !(1..=LIMIT).contains(&count) {
+                return Err("invalid command length".into());
+            }
+            command(std::str::from_utf8(&bytes[..count])?)
+        })();
+        let (prefix, mut message) = match result {
+            Ok(message) => ('+', message),
+            Err(error) => ('-', error.to_string()),
+        };
+        let reply = if message.len() < LIMIT {
+            message.insert(0, prefix);
+            message.as_str()
         } else {
-            std::str::from_utf8(&bytes[..count]).map_err(Into::into).and_then(command)
+            "-daemon response too large"
         };
-        let reply = match result {
-            Ok(message) if message.len() < LIMIT => format!("+{message}"),
-            Ok(_) => "-daemon response too large".into(),
-            Err(error) => format!("-{error}"),
-        };
-        let _ = self.socket.send_to(reply.as_bytes(), from);
+        if let Err(error) = self.socket.send_to(reply.as_bytes(), from)
+            && !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+        {
+            eprintln!("riftborders: sending command reply: {error}");
+        }
     }
 }
