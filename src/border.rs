@@ -148,8 +148,7 @@ impl Border {
         root.setMasksToBounds(true);
         root.setHidden(true);
         root.addSublayer(&ring);
-        // SkyLight bridges buffered windows for cross-process ordering. Bind the
-        // layer tree to a compositor surface and leave the window backing undrawn.
+        // SkyLight bridges buffered windows for cross-process ordering.
         let window = CgsWindow::new(frame)?;
         let registration = OverlayRegistration::new(window.id());
         // Never let our synthetic window participate in ordinary focus cycling.
@@ -157,6 +156,8 @@ impl Border {
         window.clear_tags(crate::skylight::DOCUMENT)?;
         window.set_opacity(false)?;
         window.disable_shadow();
+        // Clear the initial backing pixel so it cannot show through the surface.
+        window.clear_backing(frame.size)?;
         let surface = WindowSurface::new_scaled(window.id(), frame, &root, 1.)?;
         Ok(Self {
             _registration: registration,
