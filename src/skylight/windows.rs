@@ -179,7 +179,7 @@ impl Window<'_> {
             }
     }
 
-    pub fn visible_geometry(&self) -> Result<Option<Geometry>, ()> {
+    pub(super) fn ordered_geometry(&self) -> Result<Option<Geometry>, ()> {
         let frame = unsafe { SLSWindowIteratorGetBounds(self.iter) };
         let Some(display) = valid_frame(frame).then(|| display_for(frame)).flatten() else {
             return Ok(None);
@@ -187,10 +187,7 @@ impl Window<'_> {
         if !window_ordered(self.id)? {
             return Ok(None);
         }
-        let mut alpha = 1.;
-        let status = unsafe { SLSGetWindowAlpha(*G_CONNECTION, self.id, &mut alpha) };
-        let transparent = status == 0 && alpha <= 0.;
-        Ok((!transparent).then_some(Geometry { frame, display }))
+        Ok(Some(Geometry { frame, display }))
     }
 
     pub fn target(
@@ -239,7 +236,8 @@ pub fn onscreen_windows() -> Option<Vec<u32>> {
 fn visit_targets(iter: &CFType, spaces: &Spaces, mut visit: impl FnMut(Target)) -> Option<()> {
     visit_windows(iter, |window| {
         if window.is_candidate()
-            && let Some(geometry) = window.visible_geometry().ok()?
+            && unsafe { SLSWindowIteratorGetAlpha(window.iter) } > 0.
+            && let Some(geometry) = window.ordered_geometry().ok()?
         {
             let owner = owner_of(window.id)?;
             if !super::is_daemon_connection(owner)
@@ -255,13 +253,14 @@ fn visit_targets(iter: &CFType, spaces: &Spaces, mut visit: impl FnMut(Target)) 
 pub fn visible_windows(
     config: &crate::Config,
     spaces: &Spaces,
-    ids: &[u32],
+    ids: impl Iterator<Item = u32>,
 ) -> Option<Vec<Target>> {
     let mut targets = Vec::new();
-    if !ids.is_empty() && spaces.active.iter().any(|&(_, desktop)| desktop) {
+    let mut ids = ids.peekable();
+    if ids.peek().is_some() && spaces.active.iter().any(|&(_, desktop)| desktop) {
         let mut apps = std::collections::HashMap::new();
         let filters = config.filters_apps();
-        visit_targets(&*query_ids(ids.iter().copied())?, spaces, |target| {
+        visit_targets(&*query_ids(ids)?, spaces, |target| {
             if !filters
                 || *apps.entry(target.owner).or_insert_with(|| app_allowed(config, target.owner))
             {

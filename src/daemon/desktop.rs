@@ -83,16 +83,35 @@ impl State {
         }
 
         if drawable && spaces_ready {
+            let selection = if changes.any(FOCUS | RESCAN | ORDER) {
+                let selection = focused(&self.config, &self.spaces);
+                if selection.is_none() {
+                    retry |= FOCUS;
+                }
+                selection
+            } else {
+                None
+            };
             if rescan && !full {
                 self.inspect_ids.extend(self.overrides.keys().copied());
                 self.inspect_ids.sort_unstable();
             }
-            let ids = if full {
-                snapshot.as_deref()
-            } else {
-                (!self.inspect_ids.is_empty()).then_some(self.inspect_ids.as_slice())
-            };
+            let inventory = snapshot.as_deref().filter(|_| full);
+            if inventory.is_none()
+                && let Some(id) = self.focus.id
+                && selection.as_ref().is_some_and(|selected| selected.focus.id != Some(id))
+                && (inactive || self.overrides.contains_key(&id))
+                && self.windows.contains_key(&id)
+                && !self.inspect_ids.contains(&id)
+            {
+                // A former focus target needs to pass the inactive visibility check.
+                self.inspect_ids.push(id);
+            }
+            let ids = inventory
+                .or_else(|| (!self.inspect_ids.is_empty()).then_some(self.inspect_ids.as_slice()));
             if let Some(ids) = ids {
+                let focused_id = selection.as_ref().and_then(|selected| selected.focus.id);
+                let ids = ids.iter().copied().filter(|&id| Some(id) != focused_id);
                 if let Some(targets) = visible_windows(&self.config, &self.spaces, ids) {
                     self.windows.extend(targets.into_iter().map(|target| {
                         (target.id, Window {
@@ -101,7 +120,7 @@ impl State {
                         })
                     }));
                     let fresh = |window: &Window| window.observed == self.revision;
-                    if full {
+                    if inventory.is_some() {
                         self.windows.retain(|_, window| fresh(window));
                     } else {
                         for id in &self.inspect_ids {
@@ -114,17 +133,12 @@ impl State {
                     retry |= RESCAN;
                 }
             }
-            if changes.any(FOCUS | RESCAN | ORDER) {
-                match focused(&self.config, &self.spaces) {
-                    Some(selection) => {
-                        self.focus = selection.focus;
-                        if let Some(target) = selection.target {
-                            self.observe(target);
-                        } else if let Some(id) = self.focus.id {
-                            self.windows.remove(&id);
-                        }
-                    }
-                    None => retry |= FOCUS,
+            if let Some(selection) = selection {
+                self.focus = selection.focus;
+                if let Some(target) = selection.target {
+                    self.observe(target);
+                } else if let Some(id) = self.focus.id {
+                    self.windows.remove(&id);
                 }
             }
         }

@@ -37,7 +37,7 @@ unsafe extern "C" {
     pub fn SLSWindowIteratorGetAttributes(iter: *const CFType) -> u64;
     pub fn SLSWindowIteratorGetLevel(iter: *const CFType) -> i32;
     pub fn SLSWindowIteratorGetBounds(iter: *const CFType) -> CGRect;
-    pub fn SLSGetWindowAlpha(cid: i32, wid: u32, alpha: *mut f32) -> i32;
+    pub fn SLSWindowIteratorGetAlpha(iter: *const CFType) -> f32;
     pub fn SLSWindowIsOrderedIn(cid: i32, wid: u32, ordered: *mut u8) -> i32;
     pub fn SLSCopySpacesForWindows(
         cid: i32,

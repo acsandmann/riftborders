@@ -120,7 +120,7 @@ pub fn focused(config: &crate::Config, visible_spaces: &Spaces) -> Option<FocusO
         };
         let geometry = |window: &Window, candidate| {
             if candidate {
-                window.visible_geometry()
+                window.ordered_geometry()
             } else {
                 Ok(None)
             }
