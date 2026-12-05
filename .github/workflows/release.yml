@@ -1,12 +1,19 @@
 name: Release
 
 on:
+  push:
+    tags: ['v*']
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: Published release tag to retry
+        description: Version tag to publish or retry
         required: true
         type: string
 
@@ -14,16 +21,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.event.release.tag_name }}
+  group: release-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
   SIGNER: 2F253A4AD8299F8467853BC7F19C2C492C8CB719
   TAP_REPO: acsandmann/homebrew-tap
 
 jobs:
   build:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: macos-26
     steps:
       - name: Check release visibility
@@ -35,8 +43,8 @@ jobs:
             echo "::error::The Homebrew formula requires a public release download. Make the source repository public before publishing."
             exit 1
           fi
-          if [[ "$RELEASE_TAG" != v* || "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != false ]]; then
-            echo "::error::Expected a published release with a v-prefixed tag."
+          if [[ "$RELEASE_TAG" != v* ]]; then
+            echo "::error::Expected a v-prefixed tag."
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -75,6 +83,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -104,21 +113,55 @@ jobs:
         id: archive
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           asset="riftborders-universal-macos-${RELEASE_TAG#v}.tar.gz"
-          assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          if grep -Fxq "$asset" <<< "$assets"; then
-            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset"
+          if release=$(gh release view "$RELEASE_TAG" --json assets,isDraft,isPrerelease); then
+            prerelease=$(jq -r .isPrerelease <<< "$release")
+            if jq -e --arg asset "$asset" 'any(.assets[]; .name == $asset)' <<< "$release" >/dev/null; then
+              gh release download "$RELEASE_TAG" --pattern "$asset"
+            else
+              cp LICENSE dist/LICENSE
+              tar -C dist -czf "$asset" riftborders LICENSE
+              gh release upload "$RELEASE_TAG" "$asset"
+            fi
+            if [[ "$(jq -r .isDraft <<< "$release")" == true ]]; then
+              gh release edit "$RELEASE_TAG" --draft=false
+            fi
           else
             cp LICENSE dist/LICENSE
             tar -C dist -czf "$asset" riftborders LICENSE
-            gh release upload "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY"
+
+            repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$RELEASE_TAG" HEAD 2>/dev/null || true)
+            range=HEAD
+            if [[ -n "$previous" ]]; then
+              range="refs/tags/$previous..HEAD"
+            fi
+            notes="$RUNNER_TEMP/release-notes.md"
+            {
+              printf "## What's Changed\n\n"
+              git log --no-merges --format="- %s [\`%h\`]($repo_url/commit/%H)" "$range" --
+              if [[ -n "$previous" ]]; then
+                printf '\n**Full Changelog**: [`%s...%s`](%s/compare/%s...%s)\n' \
+                  "$previous" "$RELEASE_TAG" "$repo_url" "$previous" "$RELEASE_TAG"
+              fi
+            } > "$notes"
+
+            flags=(--verify-tag --title "$RELEASE_TAG" --notes-file "$notes")
+            prerelease=false
+            if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
+              flags+=(--prerelease)
+              prerelease=true
+            fi
+            gh release create "$RELEASE_TAG" "$asset" "${flags[@]}"
           fi
           echo "name=$asset" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "sha256=$(shasum -a 256 "$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Checkout Homebrew tap
-        if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+        if: steps.archive.outputs.prerelease == 'false'
         uses: actions/checkout@v4
         with:
           repository: ${{ env.TAP_REPO }}
@@ -126,17 +169,13 @@ jobs:
           path: tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       - name: Render and push Homebrew formula
-        if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+        if: steps.archive.outputs.prerelease == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           ASSET: ${{ steps.archive.outputs.name }}
           SHA256: ${{ steps.archive.outputs.sha256 }}
         run: |
           set -euo pipefail
-          prerelease=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
-          if [[ "$prerelease" == true ]]; then
-            exit 0
-          fi
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           if [[ "$latest" != "$RELEASE_TAG" ]]; then
             echo "Homebrew tracks the latest stable release."

@@ -31,11 +31,14 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Tag a changed package version
+        id: version
         env:
           BEFORE: ${{ github.event.before }}
         run: |
@@ -53,11 +56,23 @@ jobs:
 
           tag="v${current}"
           if existing=$(git rev-parse --verify "refs/tags/${tag}^{commit}" 2>/dev/null); then
-            if [[ "$existing" == "$GITHUB_SHA" ]]; then
-              exit 0
+            if [[ "$existing" != "$GITHUB_SHA" ]]; then
+              echo "::error::${tag} already points to ${existing}. Bump the package version."
+              exit 1
             fi
-            echo "::error::${tag} already points to ${existing}. Bump the package version."
-            exit 1
+          else
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/${tag}"
           fi
-          git tag "$tag" "$GITHUB_SHA"
-          git push origin "refs/tags/${tag}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: tag
+    if: needs.tag.outputs.tag != ''
+    permissions:
+      contents: write
+    # Tag pushes made with GITHUB_TOKEN do not trigger another workflow run.
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+    secrets: inherit
