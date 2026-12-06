@@ -1,19 +1,13 @@
-mod paint;
-
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use paint::Paint;
-pub use paint::RenderPaint;
-use serde::Deserialize;
 use toml::Value;
 
 use crate::Result;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Placement {
     Outside,
     Center,
@@ -42,7 +36,7 @@ impl Style {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Config {
     pub style: Style,
     pub exclude_apps: Vec<String>,
@@ -77,9 +71,128 @@ impl Default for Config {
 }
 
 fn number(value: &Value, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
-    let number = value.as_float().or_else(|| value.as_integer().map(|n| n as f64));
-    number.filter(|number| range.contains(number)).ok_or_else(|| {
-        format!("expected a number from {} to {}", range.start(), range.end()).into()
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|n| n as f64))
+        .filter(|number| range.contains(number))
+        .ok_or_else(|| {
+            format!("expected a number from {} to {}", range.start(), range.end()).into()
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Paint {
+    Fixed(RenderPaint),
+    Accent,
+    Appearance { light: u32, dark: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RenderPaint {
+    Solid(u32),
+    Glow(u32),
+    Gradient {
+        left: u32,
+        right: u32,
+        descending: bool,
+    },
+}
+
+impl RenderPaint {
+    pub fn padding(self) -> f64 {
+        match self {
+            Self::Glow(_) => 24.,
+            _ => 0.,
+        }
+    }
+
+    pub fn visible(self) -> bool {
+        match self {
+            Self::Solid(c) | Self::Glow(c) => c >> 24 != 0,
+            Self::Gradient { left, right, .. } => (left | right) >> 24 != 0,
+        }
+    }
+
+    pub fn mask_color(self) -> u32 {
+        match self {
+            Self::Solid(color) | Self::Glow(color) => color,
+            Self::Gradient { .. } => u32::MAX,
+        }
+    }
+}
+
+impl Paint {
+    fn resolve(self) -> RenderPaint {
+        let color = match self {
+            Self::Fixed(paint) => return paint,
+            Self::Accent => crate::skylight::appearance().accent,
+            Self::Appearance { dark, .. } if crate::skylight::appearance().dark => dark,
+            Self::Appearance { light, .. } => light,
+        };
+        RenderPaint::Solid(color)
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        use RenderPaint::{Glow, Gradient, Solid};
+        if value == "accent" {
+            return Ok(Self::Accent);
+        }
+        let call = value.strip_suffix(')').and_then(|value| value.split_once('('));
+        Ok(match call {
+            Some(("glow", color)) => Self::Fixed(Glow(argb(color)?)),
+            Some(("appearance", colors)) => {
+                let (light, dark) =
+                    colors.split_once(',').ok_or("appearance requires two colors")?;
+                Self::Appearance {
+                    light: argb(light.trim())?,
+                    dark: argb(dark.trim())?,
+                }
+            }
+            Some(("gradient", stops)) => {
+                let (a, b) = stops.split_once(',').ok_or("gradient needs two stops")?;
+                let stop = |stop| -> Result<_> {
+                    let (corner, color) =
+                        str::split_once(stop, '=').ok_or("invalid gradient stop")?;
+                    Ok((corner.trim(), argb(color.trim())?))
+                };
+                let (k1, c1) = stop(a)?;
+                let (k2, c2) = stop(b)?;
+                let (left, right, descending) = match (k1, k2) {
+                    ("top_left", "bottom_right") => (c1, c2, true),
+                    ("bottom_right", "top_left") => (c2, c1, true),
+                    ("bottom_left", "top_right") => (c1, c2, false),
+                    ("top_right", "bottom_left") => (c2, c1, false),
+                    _ => return Err("gradient needs opposite corners".into()),
+                };
+                Self::Fixed(Gradient { left, right, descending })
+            }
+            _ => Self::Fixed(Solid(argb(value)?)),
+        })
+    }
+}
+
+fn argb(value: &str) -> Result<u32> {
+    let (digits, rgb) = if let Some(rgb) = value.strip_prefix('#') {
+        if !matches!(rgb.len(), 6 | 8) {
+            return Err("expected #RRGGBB or #RRGGBBAA".into());
+        }
+        (rgb, true)
+    } else {
+        let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"));
+        (
+            hex.filter(|digits| (1..=8).contains(&digits.len()))
+                .ok_or("expected 0xAARRGGBB")?,
+            false,
+        )
+    };
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected hexadecimal color".into());
+    }
+    let color = u32::from_str_radix(digits, 16)?;
+    Ok(match (rgb, digits.len()) {
+        (true, 6) => color | 0xff000000,
+        (true, _) => color.rotate_right(8),
+        _ => color,
     })
 }
 
@@ -97,11 +210,18 @@ impl Style {
         match key {
             "color" => self.active = Paint::parse(as_string(value)?)?,
             "inactive_color" => self.inactive = Paint::parse(as_string(value)?)?,
-            "background_color" => self.background = paint::argb(as_string(value)?)?,
+            "background_color" => self.background = argb(as_string(value)?)?,
             "width" => self.width = number(value, 0.1..=100.)?,
             "corner_radius" if value.as_str() == Some("auto") => self.radius = None,
             "corner_radius" => self.radius = Some(number(value, 0. ..=500.)?),
-            "placement" => self.placement = Placement::deserialize(value.clone())?,
+            "placement" => {
+                self.placement = match as_string(value)? {
+                    "outside" => Placement::Outside,
+                    "center" => Placement::Center,
+                    "inside" => Placement::Inside,
+                    _ => return Err("expected outside, center, or inside".into()),
+                }
+            }
             "order" => {
                 self.below = match as_string(value)? {
                     "above" => false,
@@ -139,13 +259,11 @@ impl Update {
                 ("style" | "corner_radius", "uniform") => Value::Float(9.),
                 ("style", _) => return Err("expected round, square or uniform".into()),
                 ("width" | "corner_radius", value) => Value::Float(value.parse()?),
-                ("ax_focus" | "enabled" | "suppress_maximized" | "hidpi", value) => {
-                    Value::Boolean(match value {
-                        "on" | "true" => true,
-                        "off" | "false" => false,
-                        _ => return Err("expected on or off".into()),
-                    })
-                }
+                ("ax_focus" | "enabled" | "suppress_maximized" | "hidpi", value) => match value {
+                    "on" | "true" => Value::Boolean(true),
+                    "off" | "false" => Value::Boolean(false),
+                    _ => return Err("expected on or off".into()),
+                },
                 ("exclude_apps" | "blacklist" | "whitelist", value) => Value::Array(
                     value
                         .split(',')
@@ -176,15 +294,14 @@ impl Config {
         !(self.exclude_apps.is_empty() && self.blacklist.is_empty() && self.whitelist.is_empty())
     }
 
-    fn janky() -> Self {
-        let mut config = Self::default();
-        config.style.active = Paint::Fixed(RenderPaint::Solid(0xffe1e3e4));
-        config.style.width = 4.;
-        config.style.hidpi = false;
-        config.style.below = true;
-        config.style.placement = Placement::Outside;
-        config.ax_focus = crate::skylight::ax_trusted();
-        config
+    fn janky(mut self) -> Self {
+        self.style.active = Paint::Fixed(RenderPaint::Solid(0xffe1e3e4));
+        self.style.width = 4.;
+        self.style.hidpi = false;
+        self.style.below = true;
+        self.style.placement = Placement::Outside;
+        self.ax_focus = crate::skylight::ax_trusted();
+        self
     }
 
     pub fn apply(&mut self, mut settings: toml::Table) -> Result<()> {
@@ -193,36 +310,19 @@ impl Config {
         {
             return Err("duplicate active color".into());
         }
-        let mut style = self.style;
-        let (mut enabled, mut ax_focus, mut suppress_maximized) =
-            (self.enabled, self.ax_focus, self.suppress_maximized);
-        let (mut exclude_apps, mut blacklist, mut whitelist) = (None, None, None);
+        let mut next = self.clone();
         for (key, value) in settings {
             match key.as_str() {
-                "enabled" => enabled = value.try_into()?,
-                "ax_focus" => ax_focus = value.try_into()?,
-                "suppress_maximized" => suppress_maximized = value.try_into()?,
-                "exclude_apps" => exclude_apps = Some(value.try_into()?),
-                "blacklist" => blacklist = Some(value.try_into()?),
-                "whitelist" => whitelist = Some(value.try_into()?),
-                _ => style.apply(&key, &value)?,
+                "enabled" => next.enabled = value.try_into()?,
+                "ax_focus" => next.ax_focus = value.try_into()?,
+                "suppress_maximized" => next.suppress_maximized = value.try_into()?,
+                "exclude_apps" => next.exclude_apps = value.try_into()?,
+                "blacklist" => next.blacklist = value.try_into()?,
+                "whitelist" => next.whitelist = value.try_into()?,
+                _ => next.style.apply(&key, &value)?,
             }
         }
-        self.style = style;
-        [self.enabled, self.ax_focus, self.suppress_maximized] =
-            [enabled, ax_focus, suppress_maximized];
-        for (list, change) in [
-            &mut self.exclude_apps,
-            &mut self.blacklist,
-            &mut self.whitelist,
-        ]
-        .into_iter()
-        .zip([exclude_apps, blacklist, whitelist])
-        {
-            if let Some(change) = change {
-                *list = change;
-            }
-        }
+        *self = next;
         Ok(())
     }
 
@@ -241,11 +341,10 @@ impl Config {
         let Update::Global(startup) = Update::parse(args.iter().map(String::as_str))? else {
             return Err("apply-to requires a running RiftBorders instance".into());
         };
-        let mut config = if legacy {
-            Self::janky()
-        } else {
-            Self::default()
-        };
+        let mut config = Self::default();
+        if legacy {
+            config = config.janky();
+        }
         match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
             Ok(file) => {
                 if !file.metadata()?.is_file() {

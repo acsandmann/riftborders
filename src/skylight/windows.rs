@@ -1,12 +1,17 @@
 use objc2_core_graphics::*;
 
 use super::displays::{Display, display_for, with_displays};
-use super::ffi::*;
-use super::focus::app_allowed;
-use super::{Target, is_own};
+use super::*;
 
-fn window_array(id: u32) -> CFRetained<WindowIds> {
-    CFArray::from_retained_objects(&[CFNumber::new_i32(id as i32)])
+fn cf_ids(ids: impl IntoIterator<Item = u32>) -> CFRetained<WindowIds> {
+    let mut iter = ids.into_iter().map(|id| CFNumber::new_i32(id as i32));
+    match (iter.next(), iter.next()) {
+        (None, _) => CFArray::from_retained_objects(&[]),
+        (Some(a), None) => CFArray::from_retained_objects(&[a]),
+        (Some(a), Some(b)) => {
+            CFArray::from_retained_objects(&[a, b].into_iter().chain(iter).collect::<Vec<_>>())
+        }
+    }
 }
 
 fn window_spaces(windows: &WindowIds) -> Option<CFRetained<WindowIds>> {
@@ -14,7 +19,7 @@ fn window_spaces(windows: &WindowIds) -> Option<CFRetained<WindowIds>> {
 }
 
 pub fn move_to_space(id: u32, space: u64) -> crate::Result<()> {
-    let windows = window_array(id);
+    let windows = cf_ids([id]);
     unsafe { SLSMoveWindowsToManagedSpace(*G_CONNECTION, &*windows, space) };
     if window_spaces(&windows)
         .is_some_and(|spaces| spaces.iter().any(|n| n.as_i64() == Some(space as i64)))
@@ -58,21 +63,23 @@ pub fn visible_spaces() -> Option<Spaces> {
     let identifier = CFString::from_static_str("Display Identifier");
     let mut names = Vec::new();
     for display in displays.iter() {
-        let id = (|| {
+        let Some(id) = (|| {
             let space = display.get(&current)?.downcast::<CFDictionary>().ok()?;
             let space = unsafe { CFRetained::cast_unchecked::<Dictionary>(space) };
-            u64::try_from(space.get(&key)?.downcast::<CFNumber>().ok()?.as_i64()?).ok()
-        })();
-        let Some(id) = id.filter(|&id| id != 0) else { continue };
-        let desktop = match spaces.active.iter().find(|(active, _)| *active == id) {
+            let id = space.get(&key)?.downcast::<CFNumber>().ok()?.as_i64()?;
+            (id > 0).then_some(id as u64)
+        })() else {
+            continue;
+        };
+        let is_desktop = match spaces.active.iter().find(|&&(active, _)| active == id) {
             Some(&(_, desktop)) => desktop,
             None => {
-                let desktop = desktop(id);
-                spaces.active.push((id, desktop));
-                desktop
+                let is_desktop = desktop(id);
+                spaces.active.push((id, is_desktop));
+                is_desktop
             }
         };
-        if desktop
+        if is_desktop
             && let Some(name) =
                 display.get(&identifier).and_then(|value| value.downcast::<CFString>().ok())
         {
@@ -90,8 +97,7 @@ pub fn visible_spaces() -> Option<Spaces> {
 }
 
 pub(super) fn query_ids(ids: impl IntoIterator<Item = u32>) -> Option<CFRetained<CFType>> {
-    let ids: Vec<_> = ids.into_iter().map(|id| CFNumber::new_i32(id as i32)).collect();
-    query_windows(&CFArray::from_retained_objects(&ids))
+    query_windows(&cf_ids(ids))
 }
 
 fn query_windows(ids: &WindowIds) -> Option<CFRetained<CFType>> {
@@ -104,7 +110,7 @@ pub fn owner_of(id: u32) -> Option<i32> {
 }
 
 pub fn window_exists(id: u32) -> Option<bool> {
-    let count = unsafe { SLSWindowIteratorGetCount(&*query_windows(&window_array(id))?) };
+    let count = unsafe { SLSWindowIteratorGetCount(&*query_ids([id])?) };
     (count >= 0).then_some(count > 0)
 }
 
@@ -128,7 +134,7 @@ fn valid_frame(frame: CGRect) -> bool {
         && [origin.x, origin.y, size.width, size.height].into_iter().all(f64::is_finite)
 }
 
-pub(super) struct Geometry {
+struct Geometry {
     frame: CGRect,
     display: Display,
 }
@@ -166,7 +172,7 @@ pub(super) fn visit_windows(
 impl Window<'_> {
     pub fn level(&self) -> i32 { unsafe { SLSWindowIteratorGetLevel(self.iter) } }
 
-    pub fn is_candidate(&self) -> bool {
+    fn is_candidate(&self) -> bool {
         let iter = self.iter;
         self.id != 0
             && !is_own(self.id)
@@ -179,7 +185,7 @@ impl Window<'_> {
             }
     }
 
-    pub(super) fn ordered_geometry(&self) -> Result<Option<Geometry>, ()> {
+    fn ordered_geometry(&self) -> Result<Option<Geometry>, ()> {
         let frame = unsafe { SLSWindowIteratorGetBounds(self.iter) };
         let Some(display) = valid_frame(frame).then(|| display_for(frame)).flatten() else {
             return Ok(None);
@@ -190,7 +196,7 @@ impl Window<'_> {
         Ok(Some(Geometry { frame, display }))
     }
 
-    pub fn target(
+    fn target(
         &self,
         spaces: &Spaces,
         owner: i32,
@@ -199,12 +205,11 @@ impl Window<'_> {
         let Self { iter, index, id } = *self;
         let Geometry { frame, display } = geometry;
         let sticky = unsafe { SLSWindowIteratorGetTags(iter) } & STICKY != 0;
-        let memberships = window_spaces(&window_array(id)).ok_or(())?;
-        let mut active = memberships
-            .iter()
-            .filter_map(|number| number.as_i64())
-            .map(|id| id as u64)
-            .filter(|id| spaces.desktop(*id));
+        let memberships = window_spaces(&cf_ids([id])).ok_or(())?;
+        let mut active = memberships.iter().filter_map(|number| {
+            let id = number.as_i64()? as u64;
+            spaces.desktop(id).then_some(id)
+        });
         let first = active.next();
         let preferred = sticky.then(|| spaces.for_display(display.bounds)).flatten();
         let selected =
@@ -233,23 +238,6 @@ pub fn onscreen_windows() -> Option<Vec<u32>> {
     )
 }
 
-fn visit_targets(iter: &CFType, spaces: &Spaces, mut visit: impl FnMut(Target)) -> Option<()> {
-    visit_windows(iter, |window| {
-        if window.is_candidate()
-            && unsafe { SLSWindowIteratorGetAlpha(window.iter) } > 0.
-            && let Some(geometry) = window.ordered_geometry().ok()?
-        {
-            let owner = owner_of(window.id)?;
-            if !super::is_daemon_connection(owner)
-                && let Some(target) = window.target(spaces, owner, geometry).ok()?
-            {
-                visit(target);
-            }
-        }
-        Some(())
-    })
-}
-
 pub fn visible_windows(
     config: &crate::Config,
     spaces: &Spaces,
@@ -260,31 +248,24 @@ pub fn visible_windows(
     if ids.peek().is_some() && spaces.active.iter().any(|&(_, desktop)| desktop) {
         let mut apps = std::collections::HashMap::new();
         let filters = config.filters_apps();
-        visit_targets(&*query_ids(ids)?, spaces, |target| {
-            if !filters
-                || *apps.entry(target.owner).or_insert_with(|| app_allowed(config, target.owner))
+        visit_windows(&*query_ids(ids)?, |window| {
+            if window.is_candidate()
+                && unsafe { SLSWindowIteratorGetAlpha(window.iter) } > 0.
+                && let Some(geometry) = window.ordered_geometry().ok()?
             {
-                targets.push(target);
+                let owner = owner_of(window.id)?;
+                if !is_daemon_connection(owner)
+                    && let Some(target) = window.target(spaces, owner, geometry).ok()?
+                    && (!filters
+                        || *apps.entry(owner).or_insert_with(|| app_allowed(config, owner)))
+                {
+                    targets.push(target);
+                }
             }
+            Some(())
         })?;
     }
     Some(targets)
-}
-
-pub fn visible_window(
-    config: &crate::Config,
-    spaces: &Spaces,
-    id: u32,
-) -> Result<Option<Target>, ()> {
-    let iter = query_windows(&window_array(id)).ok_or(())?;
-    let mut target = None;
-    visit_targets(&iter, spaces, |window| {
-        if window.id == id && app_allowed(config, window.owner) {
-            target = Some(window);
-        }
-    })
-    .ok_or(())?;
-    Ok(target)
 }
 
 pub(super) fn window_ordered(id: u32) -> Result<bool, ()> {
@@ -318,16 +299,13 @@ pub fn refresh_target(
             ok = false;
         }
     }
-    if refresh_radius {
-        ok &= refresh_corner_radius(target);
-    }
+    ok &= !refresh_radius || refresh_corner_radius(target);
     if flags & super::ORDER != 0 {
-        if let Ok(level) = window_level(target.id) {
-            target.level = level;
-            target.sublevel = unsafe { SLSGetWindowSubLevel(*G_CONNECTION, target.id) };
-        } else {
-            ok = false;
-        }
+        let Ok(level) = window_level(target.id) else {
+            return false;
+        };
+        target.level = level;
+        target.sublevel = unsafe { SLSGetWindowSubLevel(*G_CONNECTION, target.id) };
     }
     ok
 }
@@ -344,18 +322,17 @@ fn refresh_corner_radius(target: &mut Target) -> bool {
         return false;
     };
     let mut radius = None;
-    let complete = visit_windows(&iter, |window| {
+    let visited = visit_windows(&iter, |window| {
         if window.id == target.id {
             radius = Some(corner_radius(window.iter, window.index));
         }
         Some(())
-    })
-    .is_some();
-    if complete && let Some(radius) = radius {
-        target.radius = radius;
-        return true;
-    }
-    false
+    });
+    let (Some(()), Some(radius)) = (visited, radius) else {
+        return false;
+    };
+    target.radius = radius;
+    true
 }
 
 // macOS 27 private API: (iterator, index) -> retained array of radii.
@@ -364,25 +341,177 @@ type GetCornerRadii =
 
 fn corner_radius_api() -> Option<GetCornerRadii> {
     static GET: std::sync::OnceLock<Option<GetCornerRadii>> = std::sync::OnceLock::new();
-    *GET.get_or_init(|| unsafe {
-        let symbol = optional_symbol(c"SLSWindowIteratorGetResolvedCornerRadii")?;
-        Some(std::mem::transmute::<*mut c_void, GetCornerRadii>(symbol))
-    })
+    *GET.get_or_init(|| unsafe { super::symbol(c"SLSWindowIteratorGetResolvedCornerRadii") })
 }
 
 fn corner_radius(iter: &CFType, index: isize) -> Option<f64> {
-    let get = corner_radius_api()?;
-    let values = unsafe { get(iter, index)? };
+    let values = unsafe { corner_radius_api()?(iter, index)? };
     if !matches!(values.len(), 1 | 4) {
         return None;
     }
-    let mut radii = values.iter().map(|value| value.downcast::<CFNumber>().ok()?.as_f64());
+    let mut radii = values.iter().map(|value| {
+        let radius = value.downcast::<CFNumber>().ok()?.as_f64()?;
+        (0. ..=500.).contains(&radius).then_some(radius)
+    });
     let radius = radii.next()??;
-    ((0. ..=500.).contains(&radius)
-        && radii.all(|value| {
-            value.is_some_and(|n| (0. ..=500.).contains(&n) && (radius - n).abs() <= 0.01)
-        }))
-    .then_some(radius)
+    radii
+        .all(|value| value.is_some_and(|n| (radius - n).abs() <= 0.01))
+        .then_some(radius)
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> NullableRetained;
+    fn AXUIElementCopyAttributeValue(
+        app: &CFType,
+        attr: &CFString,
+        value: &mut NullableRetained,
+    ) -> i32;
+    fn AXUIElementSetMessagingTimeout(app: &CFType, seconds: f32) -> i32;
+    fn _AXUIElementGetWindow(window: &CFType, id: *mut u32) -> i32;
+}
+
+pub fn ax_trusted() -> bool { unsafe { AXIsProcessTrusted() } }
+
+fn ax_window(owner: i32) -> Option<u32> {
+    unsafe {
+        let app = AXUIElementCreateApplication(connection_pid(owner)?)?;
+        if AXUIElementSetMessagingTimeout(&app, 0.025) != 0 {
+            return None;
+        }
+        let attribute = CFString::from_static_str("AXFocusedWindow");
+        let window = read(|value| AXUIElementCopyAttributeValue(&app, &attribute, value))??;
+        read(|id| _AXUIElementGetWindow(&window, id)).filter(|id| *id != 0)
+    }
+}
+
+fn app_allowed(config: &crate::Config, owner: i32) -> bool {
+    if !config.filters_apps() {
+        return true;
+    }
+    let Some(pid) = connection_pid(owner) else {
+        return config.whitelist.is_empty();
+    };
+    let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    let bundle = app.as_ref().and_then(|a| a.bundleIdentifier()).map(|s| s.to_string());
+    if bundle.as_ref().is_some_and(|id| config.exclude_apps.contains(id)) {
+        return false;
+    }
+    if config.blacklist.is_empty() && config.whitelist.is_empty() {
+        return true;
+    }
+    let local = app.as_ref().and_then(|a| a.localizedName()).map(|s| s.to_string());
+    let has = |list: &[String], names: &[Option<&str>]| {
+        names.iter().flatten().any(|n| list.iter().any(|x| x == n))
+    };
+    let known = [bundle.as_deref(), local.as_deref()];
+    if has(&config.blacklist, &known) {
+        return false;
+    }
+    let allowed = config.whitelist.is_empty() || has(&config.whitelist, &known);
+    if allowed && config.blacklist.is_empty() {
+        return true;
+    }
+    let mut buf = [0; 256];
+    let proc_name = super::process_name(pid, &mut buf).map(String::from_utf8_lossy);
+    let proc = [proc_name.as_deref()];
+    !has(&config.blacklist, &proc) && (allowed || has(&config.whitelist, &proc))
+}
+
+// Keep the focused app subscribed, so an untracked sibling can become key.
+#[derive(Default)]
+pub struct Focus {
+    pub id: Option<u32>,
+    pub owner: Option<i32>,
+    pub siblings: Vec<u32>,
+}
+#[derive(Default)]
+pub struct FocusObservation {
+    pub focus: Focus,
+    pub target: Option<Target>,
+}
+
+pub fn focused(config: &crate::Config, visible_spaces: &Spaces) -> Option<FocusObservation> {
+    unsafe {
+        let cid = *G_CONNECTION;
+        let mut psn = [0; 2];
+        let mut fallback = 0;
+        if SLPSGetKeyFocusProcess(&mut psn, &mut fallback) != 0 {
+            return None;
+        }
+        if psn == [0, 0] || visible_spaces.active.is_empty() {
+            return Some(FocusObservation::default());
+        }
+        let owner =
+            read(|owner| SLSGetConnectionIDForPSN(cid, &psn, owner)).filter(|owner| *owner != 0)?;
+        if is_daemon_connection(owner) {
+            return Some(FocusObservation::default());
+        }
+        let ax = config.ax_focus.then(|| ax_window(owner)).flatten();
+        let spaces: Vec<_> = visible_spaces.ids().map(|id| CFNumber::new_i64(id as i64)).collect();
+        let spaces = CFArray::from_retained_objects(&spaces);
+        let keys = [
+            SLSWindowQueryKeyOwner,
+            SLSWindowQueryKeySpaces,
+            SLSWindowQueryKeyWorkspaceWindowListOptions,
+        ];
+        let values: [&CFType; 3] = [&*CFNumber::new_i32(owner), &*spaces, &*CFNumber::new_i32(2)];
+        let query = SLSWindowQueryCreate(&CFDictionary::from_slices(&keys, &values))?;
+        let result = SLSWindowQueryRun(cid, &query, 2)?;
+        let iter = SLSWindowQueryResultCopyWindows(&*result)?;
+        let mut siblings = Vec::new();
+        let mut selection = None;
+        let allowed = app_allowed(config, owner);
+        let select = |window: &Window, candidate: bool, force: bool| {
+            let bounds = candidate.then(|| window.ordered_geometry().transpose()).flatten();
+            (force || bounds.is_some()).then(|| {
+                let target = bounds.filter(|_| allowed).map_or(Ok(None), |bounds| {
+                    bounds.and_then(|bounds| window.target(visible_spaces, owner, bounds))
+                });
+                (window.id, target)
+            })
+        };
+        visit_windows(&iter, |window| {
+            let candidate = window.is_candidate();
+            if candidate {
+                siblings.push(window.id);
+            }
+            // AX can override the frontmost candidate, even with an ineligible window.
+            let is_ax = ax == Some(window.id);
+            if (is_ax || (candidate && selection.is_none()))
+                && let Some(next) = select(&window, candidate, is_ax)
+            {
+                selection = Some(next);
+            }
+            Some(())
+        })?;
+        if let Some(id) = ax.filter(|id| selection.as_ref().is_none_or(|(wid, _)| wid != id))
+            && owner_of(id)? == owner
+        {
+            visit_windows(&*query_ids([id])?, |window| {
+                if window.id == id {
+                    selection = select(&window, allowed && window.is_candidate(), true);
+                }
+                Some(())
+            })?;
+        }
+        let (id, target) = match selection {
+            Some((id, result)) => {
+                siblings.push(id);
+                (Some(id), result.ok()?)
+            }
+            None => (None, None),
+        };
+        siblings.sort_unstable();
+        siblings.dedup();
+        let focus = Focus {
+            id,
+            owner: Some(owner),
+            siblings,
+        };
+        Some(FocusObservation { focus, target })
+    }
 }
 
 #[cfg(test)]

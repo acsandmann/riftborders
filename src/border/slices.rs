@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGAffineTransformMake, CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace,
@@ -9,7 +8,7 @@ use objc2_core_graphics::{
 };
 use objc2_quartz_core::CALayer;
 
-use super::{argb_color, inset, rect};
+use super::{argb_color, cf_as_object, inset, rect};
 
 // SwiftUI's continuous rounded rectangle starts turning this far from the
 // corner for a unit radius. The cubics below use that distance as their unit.
@@ -86,8 +85,8 @@ impl TextureKey {
         let pixels = full.map(|n| n.min(template));
         let edges = full.map(|n| if n < template { 0 } else { edge });
         pixels
-            .iter()
-            .all(|&n| (1..=512).contains(&n))
+            .into_iter()
+            .all(|n| (1..=512).contains(&n))
             .then_some(Self { stroke, pixels, edges })
     }
 
@@ -111,9 +110,8 @@ impl TextureKey {
             let x = horizontal as f64 / width as f64;
             let y = vertical as f64 / height as f64;
             layer.setContentsCenter(rect(x, y, 1. - 2. * x, 1. - 2. * y));
-            unsafe {
-                layer.setContents(Some(&*CFRetained::as_ptr(image).as_ptr().cast::<AnyObject>()))
-            };
+            // CGImage is an Objective-C CF object accepted by CALayer.
+            unsafe { layer.setContents(Some(cf_as_object(image))) };
             true
         })
     }
@@ -138,7 +136,7 @@ impl TextureKey {
         let color = argb_color(color);
         if pad > 0. {
             // Bake a static halo into the template, clipped out of the content.
-            let bounds = rect(0., 0., size.width, size.height);
+            let bounds = CGRect::new(CGPoint::ZERO, size);
             let inner = inset(bounds, pad + width);
             if !inner.is_empty() {
                 let clip = CGMutablePath::new();

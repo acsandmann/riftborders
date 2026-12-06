@@ -13,7 +13,7 @@ use slices::{CORNER_EXTENT_PER_RADIUS, Stroke, TextureKey};
 
 use crate::Result;
 use crate::config::{Placement, RenderPaint, Style};
-use crate::skylight::{self, OverlayRegistration, Target};
+use crate::skylight::{self, OverlayRegistration, STICKY, Target};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
@@ -37,12 +37,9 @@ fn exterior(r: CGRect, width: f64, scale: f64) -> CGRect {
 }
 
 fn layer_coordinates(frame: CGRect, target: CGRect) -> CGRect {
-    rect(
-        target.origin.x - frame.origin.x,
-        frame.origin.y + frame.size.height - target.origin.y - target.size.height,
-        target.size.width,
-        target.size.height,
-    )
+    let x = target.origin.x - frame.origin.x;
+    let y = frame.origin.y + frame.size.height - target.origin.y - target.size.height;
+    CGRect::new(CGPoint::new(x, y), target.size)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,6 +86,11 @@ struct Presentation {
 fn argb_color(argb: u32) -> CFRetained<CGColor> {
     let channel = |shift: u32| ((argb >> shift) & 255) as f64 / 255.;
     CGColor::new_generic_rgb(channel(16), channel(8), channel(0), channel(24))
+}
+
+// The caller must ensure the CF object can be used as an Objective-C object.
+unsafe fn cf_as_object<T: objc2_core_foundation::Type>(value: &CFRetained<T>) -> &AnyObject {
+    unsafe { &*CFRetained::as_ptr(value).as_ptr().cast() }
 }
 
 pub struct Border {
@@ -193,18 +195,16 @@ impl Border {
         }
         let (appearance, outline) = BorderAppearance::layout(target, style, paint);
         let old = self.presentation;
-        let window = &self.window;
         if old.is_some_and(|p| p.target == target && p.appearance == appearance) {
-            if !reorder {
-                return Ok(());
+            if reorder {
+                // Restore stacking without opening a geometry transaction.
+                if appearance.below {
+                    self.window.order_below(Some(target.id))?;
+                } else {
+                    self.window.order_above(Some(target.id))?;
+                }
             }
-            // Restore stacking without opening a geometry transaction.
-            let order = if appearance.below {
-                CgsWindow::order_below
-            } else {
-                CgsWindow::order_above
-            };
-            return Ok(order(window, Some(target.id))?);
+            return Ok(());
         }
 
         let frame = exterior(outline, appearance.paint.padding(), target.scale);
@@ -229,13 +229,12 @@ impl Border {
             if old.is_some() {
                 self.order_out()?;
             }
-            use crate::skylight::STICKY;
             if !target.sticky && old.is_none_or(|p| p.target.sticky) {
-                window.clear_tags(STICKY)?;
+                self.window.clear_tags(STICKY)?;
             }
-            skylight::move_to_space(window.id(), target.space)?;
+            skylight::move_to_space(self.window.id(), target.space)?;
             if target.sticky {
-                window.set_tags(STICKY)?;
+                self.window.set_tags(STICKY)?;
             }
         }
         let stack_changed = old.is_none_or(|p| {
@@ -246,8 +245,8 @@ impl Border {
                 || p.appearance.below != appearance.below
         });
         if stack_changed {
-            window.set_level(target.level)?;
-            window.set_sublevel(target.sublevel)?;
+            self.window.set_level(target.level)?;
+            self.window.set_sublevel(target.sublevel)?;
         }
         if scale_changed {
             self.surface.set_scale(target.scale)?;
@@ -317,8 +316,7 @@ impl Border {
             gradient.setEndPoint(CGPoint::new(1., 1. - start));
             let (left, right) = (argb_color(left), argb_color(right));
             // CGColor is an Objective-C CF object accepted by CAGradientLayer.
-            let objects = [&left, &right]
-                .map(|color| unsafe { &*CFRetained::as_ptr(color).as_ptr().cast::<AnyObject>() });
+            let objects = [&left, &right].map(|color| unsafe { cf_as_object(color) });
             let colors = NSArray::from_slice(&objects);
             unsafe { gradient.setColors(Some(&colors)) };
         } else if let Some(gradient) = self.gradient.take() {
@@ -335,7 +333,6 @@ impl Border {
         target: Target,
         appearance: BorderAppearance,
     ) {
-        let bounds = CGRect::new(CGPoint::ZERO, frame.size);
         let stroke = Stroke {
             width: appearance.width,
             extent: appearance.corner_extent,
@@ -345,37 +342,39 @@ impl Border {
         };
         let ring = inset(ring, -stroke.pad);
         self.ring.setFrame(ring);
-        let key = TextureKey::new(ring.size, stroke);
-        let installed = matches!((&self.ring_contents, key), (RingContents::Raster(old), Some(key)) if *old == key);
-        if !installed && let Some(key) = key.filter(|key| key.install(&self.ring)) {
-            if let RingContents::Vector(layer) = &self.ring_contents {
-                layer.removeFromSuperlayer();
+        match TextureKey::new(ring.size, stroke) {
+            Some(key) if matches!(self.ring_contents, RingContents::Raster(old) if old == key) => {}
+            Some(key) if key.install(&self.ring) => {
+                if let RingContents::Vector(layer) = &self.ring_contents {
+                    layer.removeFromSuperlayer();
+                }
+                self.ring_contents = RingContents::Raster(key);
             }
-            self.ring_contents = RingContents::Raster(key);
-        } else if !installed {
-            // Oversized corners use the same contour directly in a shape layer.
-            if !matches!(self.ring_contents, RingContents::Vector(_)) {
-                unsafe { self.ring.setContents(None) };
-                let layer = CAShapeLayer::new();
-                unsafe { layer.setFillRule(kCAFillRuleEvenOdd) };
-                self.ring.addSublayer(&layer);
-                self.ring_contents = RingContents::Vector(layer);
+            _ => {
+                // Use the same contour directly when a texture is unavailable.
+                if !matches!(self.ring_contents, RingContents::Vector(_)) {
+                    unsafe { self.ring.setContents(None) };
+                    let vector = CAShapeLayer::new();
+                    unsafe { vector.setFillRule(kCAFillRuleEvenOdd) };
+                    self.ring.addSublayer(&vector);
+                    self.ring_contents = RingContents::Vector(vector);
+                }
+                let RingContents::Vector(vector) = &self.ring_contents else {
+                    unreachable!()
+                };
+                let color = argb_color(stroke.color);
+                vector.setFrame(CGRect::new(CGPoint::ZERO, ring.size));
+                vector.setContentsScale(target.scale);
+                vector.setFillColor(Some(&color));
+                vector.setPath(Some(&stroke.path(ring.size)));
+                vector.setShadowColor(Some(&color));
+                vector.setShadowOpacity(if stroke.pad > 0. { 1. } else { 0. });
+                vector.setShadowRadius(10.);
+                vector.setShadowOffset(CGSize::ZERO);
             }
-            let RingContents::Vector(vector) = &self.ring_contents else {
-                unreachable!()
-            };
-            vector.setFrame(CGRect::new(CGPoint::ZERO, ring.size));
-            vector.setContentsScale(target.scale);
-            let color = argb_color(stroke.color);
-            vector.setFillColor(Some(&color));
-            vector.setPath(Some(&stroke.path(ring.size)));
-            vector.setShadowColor(Some(&color));
-            vector.setShadowOpacity(if stroke.pad > 0. { 1. } else { 0. });
-            vector.setShadowRadius(10.);
-            vector.setShadowOffset(CGSize::ZERO);
         }
         if let Some(gradient) = &self.gradient {
-            gradient.setFrame(bounds);
+            gradient.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
             gradient.setContentsScale(target.scale);
         }
         if let Some(fill) = &self.fill {

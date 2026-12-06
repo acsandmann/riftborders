@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use commands::Request;
 use config::Config;
+use daemon::ConfigSource;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn run() -> Result<()> {
     let mut args = std::env::args();
     let mut legacy = args
         .next()
-        .is_some_and(|arg| Path::new(&arg).file_name().is_some_and(|n| n == "borders"));
+        .is_some_and(|arg| Path::new(&arg).file_name() == Some("borders".as_ref()));
     let mut path = None;
     let mut options = Vec::new();
     let mut operation = None;
@@ -34,12 +36,12 @@ fn run() -> Result<()> {
             "--janky" => legacy = true,
             "--config" => path = Some(PathBuf::from(args.next().ok_or("--config needs a path")?)),
             _ if arg.contains('=') => options.push(arg),
-            _ => {
-                let command = Request::named(&arg)
-                    .filter(|_| operation.is_none())
-                    .ok_or_else(|| format!("unknown argument: {arg}"))?;
+            _ if operation.is_none()
+                && let Some(command) = Request::named(&arg) =>
+            {
                 operation = Some((command, arg));
             }
+            _ => return Err(format!("unknown argument: {arg}").into()),
         }
     }
     if operation.is_some() && (path.is_some() || !options.is_empty()) {
@@ -49,29 +51,26 @@ fn run() -> Result<()> {
     let directory = commands::directory(&home)?;
     let socket = directory.join("commands");
     let reply = if let Some((command, text)) = operation {
-        match commands::send(&socket, &text, Duration::ZERO)? {
-            Some(reply) => reply,
-            None if matches!(command, Request::Status) => "stopped".into(),
-            None if matches!(command, Request::Config) => {
+        match (commands::send(&socket, &text, Duration::ZERO)?, command) {
+            (Some(reply), _) => reply,
+            (None, Request::Status) => "stopped".into(),
+            (None, Request::Config) => {
                 let path = Config::path(&home, None)?;
                 format!("{:#?}", Config::read(&path, false, &[], legacy)?)
             }
-            None => return Err("RiftBorders is not running".into()),
+            (None, _) => return Err("RiftBorders is not running".into()),
         }
+    } else if let Some(_lock) = commands::instance_lock(&directory)? {
+        let explicit = path.is_some();
+        let path = Config::path(&home, path.as_deref())?;
+        let source = ConfigSource {
+            path,
+            explicit,
+            options,
+            legacy,
+        };
+        return daemon::run(source, socket);
     } else {
-        if let Some(_lock) = commands::instance_lock(&directory)? {
-            let explicit = path.is_some();
-            let path = Config::path(&home, path.as_deref())?;
-            return daemon::run(
-                daemon::ConfigSource {
-                    path,
-                    explicit,
-                    options,
-                    legacy,
-                },
-                socket,
-            );
-        }
         if path.is_some() || options.is_empty() {
             return Err("RiftBorders is already running".into());
         }

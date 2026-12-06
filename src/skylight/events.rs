@@ -1,35 +1,45 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
+use objc2_app_kit::{NSColor, NSColorSpace};
+use objc2_core_foundation::*;
 use objc2_core_graphics::{
     CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback,
     CGDisplayRemoveReconfigurationCallback, CGError,
 };
 
-use super::ffi::*;
-use super::is_own;
+use super::{
+    G_CONNECTION, SLEventCreateNextEvent, SLSGetEventPort, SLSRegisterConnectionNotifyProc,
+    SLSRegisterNotifyProc, SLSRemoveConnectionNotifyProc, SLSRemoveNotifyProc,
+    SLSRequestNotificationsForWindows, is_own,
+};
 
-pub const GEOMETRY: u32 = 1;
-pub const FOCUS: u32 = 2;
-pub const ORDER: u32 = 4;
-pub const DISPLAYS_CHANGED: u32 = 8;
-pub const INVALIDATE: u32 = 16;
-pub const OVERVIEW: u32 = 32;
-pub const RESCAN: u32 = 64;
-pub const MEMBERSHIP: u32 = 128;
-static MOTION: AtomicU64 = AtomicU64::new(0);
-const TRACK_INACTIVE: u64 = 1 << 32;
-pub static SLEEPING: AtomicBool = AtomicBool::new(false);
-pub static TRACE: AtomicBool = AtomicBool::new(false);
+pub const GEOMETRY: u32 = 1 << 0;
+pub const FOCUS: u32 = 1 << 1;
+pub const ORDER: u32 = 1 << 2;
+pub const DISPLAYS_CHANGED: u32 = 1 << 3;
+pub const INVALIDATE: u32 = 1 << 4;
+pub const OVERVIEW: u32 = 1 << 5;
+pub const RESCAN: u32 = 1 << 6;
+pub const MEMBERSHIP: u32 = 1 << 7;
 pub const DESTROYED: u32 = 1 << 8;
 pub const CREATED: u32 = 1 << 9;
-pub const REPLACED: u32 = 1 << 15;
-pub const REMOVED: u32 = 1 << 17;
-const MAX_PENDING_WINDOWS: usize = 1024;
-
 pub const LOST_LIFECYCLE: u32 = 1 << 10;
+pub const APPEARANCE: u32 = 1 << 11;
 pub const RESIZED: u32 = 1 << 12;
+pub const DEFERRED: u32 = 1 << 13;
+pub const SUBSCRIPTIONS: u32 = 1 << 14;
+pub const REPLACED: u32 = 1 << 15;
+pub const REMOVED: u32 = 1 << 16;
+pub const COMMAND: u32 = 1 << 17;
+pub const STOP: u32 = 1 << 18;
+
+static MOTION: AtomicU64 = AtomicU64::new(0);
+const TRACK_INACTIVE: u64 = 1 << 32;
+static SLEEPING: AtomicBool = AtomicBool::new(false);
+pub static TRACE: AtomicBool = AtomicBool::new(false);
+const MAX_PENDING_WINDOWS: usize = 1024;
 
 #[derive(Default)]
 pub struct Changes {
@@ -79,19 +89,18 @@ impl Changes {
         };
         if self.windows.len() < MAX_PENDING_WINDOWS {
             self.windows.insert(index, change);
+            return;
+        }
+        self.desktop |= DESKTOP_CHANGED;
+        if flags & DESTROYED == 0 {
+            return;
+        }
+        // Preserve close evidence before reconstructible window updates.
+        if let Some(replace) = self.windows.iter().rposition(|event| event.flags & DESTROYED == 0) {
+            self.windows.remove(replace);
+            self.windows.insert(self.index(id).unwrap_err(), change);
         } else {
-            self.desktop |= DESKTOP_CHANGED;
-            if flags & DESTROYED != 0 {
-                // Preserve close evidence before reconstructible window updates.
-                if let Some(replace) =
-                    self.windows.iter().rposition(|event| event.flags & DESTROYED == 0)
-                {
-                    self.windows.remove(replace);
-                    self.push(change);
-                } else {
-                    self.desktop |= LOST_LIFECYCLE;
-                }
-            }
+            self.desktop |= LOST_LIFECYCLE;
         }
     }
 
@@ -133,38 +142,30 @@ const SLEEP: u32 = 102;
 const WAKE: u32 = 103;
 const REORDER: u32 = 808;
 
-#[derive(Clone, Copy)]
-enum Scope {
-    Local,
-    Global,
-    RequiredLocal,
-    RequiredGlobal,
-}
+const GLOBAL: u8 = 1;
+const REQUIRED: u8 = 2;
 
 // Table order determines the status capability mask. Payload offsets are in bytes.
-struct Notice(u32, Scope, Option<usize>, u32);
-static NOTICES: &[Notice] = &{
-    use Scope::*;
-    [
-        Notice(SLEEP, Local, None, FOCUS),
-        Notice(WAKE, Local, None, WOKE),
-        Notice(804, RequiredLocal, Some(0), MEMBERSHIP | DESTROYED),
-        Notice(806, RequiredLocal, Some(0), GEOMETRY),
-        Notice(807, RequiredLocal, Some(0), GEOMETRY | RESIZED),
-        Notice(REORDER, RequiredLocal, Some(0), ORDER),
-        Notice(811, Local, Some(0), ORDER),
-        Notice(815, RequiredLocal, Some(0), MEMBERSHIP),
-        Notice(816, RequiredLocal, Some(0), MEMBERSHIP),
-        Notice(1322, Global, Some(0), FOCUS),
-        Notice(1325, RequiredGlobal, Some(8), CREATED | MEMBERSHIP),
-        Notice(1326, RequiredGlobal, Some(8), REMOVED | MEMBERSHIP),
-        Notice(1329, Local, None, DESKTOP_CHANGED),
-        Notice(1334, Local, None, FOCUS),
-        Notice(1335, Local, None, FOCUS),
-        Notice(1401, RequiredGlobal, None, DESKTOP_CHANGED),
-        Notice(1508, RequiredGlobal, None, FOCUS),
-    ]
-};
+struct Notice(u32, u8, Option<usize>, u32);
+static NOTICES: &[Notice] = &[
+    Notice(SLEEP, 0, None, FOCUS),
+    Notice(WAKE, 0, None, WOKE),
+    Notice(804, REQUIRED, Some(0), MEMBERSHIP | DESTROYED),
+    Notice(806, REQUIRED, Some(0), GEOMETRY),
+    Notice(807, REQUIRED, Some(0), GEOMETRY | RESIZED),
+    Notice(REORDER, REQUIRED, Some(0), ORDER),
+    Notice(811, 0, Some(0), ORDER),
+    Notice(815, REQUIRED, Some(0), MEMBERSHIP),
+    Notice(816, REQUIRED, Some(0), MEMBERSHIP),
+    Notice(1322, GLOBAL, Some(0), FOCUS),
+    Notice(1325, REQUIRED | GLOBAL, Some(8), CREATED | MEMBERSHIP),
+    Notice(1326, REQUIRED | GLOBAL, Some(8), REMOVED | MEMBERSHIP),
+    Notice(1329, 0, None, DESKTOP_CHANGED),
+    Notice(1334, 0, None, FOCUS),
+    Notice(1335, 0, None, FOCUS),
+    Notice(1401, REQUIRED | GLOBAL, None, DESKTOP_CHANGED),
+    Notice(1508, REQUIRED | GLOBAL, None, FOCUS),
+];
 
 fn window_id(offset: usize, bytes: &[u8]) -> Option<u32> {
     let id = u32::from_ne_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
@@ -221,43 +222,6 @@ unsafe extern "C-unwind" fn display_changed(
     request(WOKE);
 }
 
-#[cfg(test)]
-#[test]
-fn notification_payload_boundaries() {
-    let decode = |id, bytes: &[u8]| {
-        let offset = NOTICES.iter().find(|event| event.0 == id)?.2?;
-        window_id(offset, bytes)
-    };
-    let mut payload = [0; 12];
-    payload[8..].copy_from_slice(&42u32.to_ne_bytes());
-    assert_eq!(decode(806, &42u32.to_ne_bytes()), Some(42));
-    assert_eq!(decode(1326, &payload), Some(42));
-    for len in 0..12 {
-        assert_eq!(decode(1325, &payload[..len]), None);
-    }
-    assert_eq!(decode(807, &[0; 3]), None);
-    assert_eq!(decode(1204, &payload), None);
-}
-
-#[cfg(test)]
-#[test]
-fn reused_id_survives_a_space_removal_after_creation() {
-    let mut changes = Changes::default();
-    for flags in [DESTROYED, CREATED, REMOVED] {
-        changes.push(WindowChange {
-            id: 42,
-            flags: flags | MEMBERSHIP,
-        });
-    }
-    let [change] = changes.windows.as_slice() else {
-        panic!("expected a single reconciliation")
-    };
-    assert_eq!(
-        change.flags & (DESTROYED | CREATED | REMOVED | REPLACED),
-        DESTROYED | REMOVED | REPLACED
-    );
-}
-
 unsafe extern "C-unwind" fn drain_events(
     _: *mut CFMachPort,
     _: *mut c_void,
@@ -295,20 +259,11 @@ fn subscription(notice: &'static Notice, register: bool) -> i32 {
     let &Notice(id, scope, ..) = notice;
     let context = std::ptr::from_ref(notice).cast_mut().cast();
     unsafe {
-        if matches!(scope, Scope::Global | Scope::RequiredGlobal) {
-            let call = if register {
-                SLSRegisterNotifyProc
-            } else {
-                SLSRemoveNotifyProc
-            };
-            call(global_callback, id, context)
-        } else {
-            let call = if register {
-                SLSRegisterConnectionNotifyProc
-            } else {
-                SLSRemoveConnectionNotifyProc
-            };
-            call(*G_CONNECTION, callback, id, context)
+        match (scope & GLOBAL != 0, register) {
+            (true, true) => SLSRegisterNotifyProc(global_callback, id, context),
+            (true, false) => SLSRemoveNotifyProc(global_callback, id, context),
+            (false, true) => SLSRegisterConnectionNotifyProc(*G_CONNECTION, callback, id, context),
+            (false, false) => SLSRemoveConnectionNotifyProc(*G_CONNECTION, callback, id, context),
         }
     }
 }
@@ -317,9 +272,9 @@ fn subscription(notice: &'static Notice, register: bool) -> i32 {
 pub struct Notifications {
     registered: u32,
     display: bool,
+    system: Option<CFRetained<CFNotificationCenter>>,
     tracked: Vec<u32>,
     next: Vec<u32>,
-    seen: std::collections::HashSet<u32>,
 }
 impl Notifications {
     pub fn new() -> crate::Result<Self> {
@@ -330,26 +285,48 @@ impl Notifications {
             if matches!(event.0, SLEEP | WAKE) {
                 sleep |= bit;
             }
-            let status = subscription(event, true);
-            if status == 0 {
-                guard.registered |= bit;
-            } else if matches!(event.1, Scope::RequiredLocal | Scope::RequiredGlobal) {
-                return Err(
-                    format!("required notification {} unavailable ({status})", event.0).into(),
-                );
+            match subscription(event, true) {
+                0 => guard.registered |= bit,
+                status if event.1 & REQUIRED != 0 => {
+                    return Err(format!(
+                        "required notification {} unavailable ({status})",
+                        event.0
+                    )
+                    .into());
+                }
+                _ => {}
             }
         }
         // Never suppress sleep without the matching wake notification.
         if guard.registered & sleep != sleep {
             guard.unregister(sleep);
         }
-        if unsafe {
+        let display = unsafe {
             CGDisplayRegisterReconfigurationCallback(Some(display_changed), std::ptr::null_mut())
-        } != CGError::Success
-        {
+        };
+        if display != CGError::Success {
             return Err("display callback registration failed".into());
         }
         guard.display = true;
+        let center = CFNotificationCenter::distributed_center()
+            .ok_or("system notification center unavailable")?;
+        unsafe {
+            for name in [
+                LOCK,
+                UNLOCK,
+                "AppleInterfaceThemeChangedNotification",
+                "AppleColorPreferencesChangedNotification",
+            ] {
+                center.add_observer(
+                    std::ptr::from_ref(&LOCKED).cast(),
+                    Some(changed),
+                    Some(&CFString::from_static_str(name)),
+                    std::ptr::null(),
+                    CFNotificationSuspensionBehavior::DeliverImmediately,
+                );
+            }
+        }
+        guard.system = Some(center);
         Ok(guard)
     }
 
@@ -366,22 +343,33 @@ impl Notifications {
         let scope = if inactive { TRACK_INACTIVE } else { 0 };
         MOTION.store(scope | u64::from(focus.unwrap_or(0)), Ordering::Release);
         self.next.clear();
-        self.seen.clear();
-        self.next.extend(ids.filter(|&id| self.seen.insert(id)).take(1024));
+        self.next.extend(ids);
         self.next.sort_unstable();
-        if self.tracked != self.next {
-            let status = unsafe {
-                SLSRequestNotificationsForWindows(
-                    *G_CONNECTION,
-                    self.next.as_ptr(),
-                    self.next.len() as i32,
-                )
-            };
-            if status != 0 {
-                return false;
+        self.next.dedup();
+        const MAX_TRACKED: usize = 1024;
+        if self.next.len() > MAX_TRACKED {
+            self.next.truncate(MAX_TRACKED);
+            if let Some(id) = focus
+                && self.next.binary_search(&id).is_err()
+            {
+                self.next[MAX_TRACKED - 1] = id;
+                self.next.sort_unstable();
             }
-            std::mem::swap(&mut self.tracked, &mut self.next);
         }
+        if self.tracked == self.next {
+            return true;
+        }
+        let status = unsafe {
+            SLSRequestNotificationsForWindows(
+                *G_CONNECTION,
+                self.next.as_ptr(),
+                self.next.len() as i32,
+            )
+        };
+        if status != 0 {
+            return false;
+        }
+        std::mem::swap(&mut self.tracked, &mut self.next);
         true
     }
 
@@ -397,6 +385,9 @@ impl Notifications {
 impl Drop for Notifications {
     fn drop(&mut self) {
         unsafe {
+            if let Some(center) = &self.system {
+                center.remove_every_observer(std::ptr::from_ref(&LOCKED).cast());
+            }
             if self.display {
                 CGDisplayRemoveReconfigurationCallback(Some(display_changed), std::ptr::null_mut());
             }
@@ -404,4 +395,110 @@ impl Drop for Notifications {
         }
         self.unregister(u32::MAX);
     }
+}
+
+pub fn desktop_awake() -> bool {
+    !SLEEPING.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire)
+}
+
+static LOCKED: AtomicBool = AtomicBool::new(false);
+const LOCK: &str = "com.apple.screenIsLocked";
+const UNLOCK: &str = "com.apple.screenIsUnlocked";
+
+#[derive(Clone, Copy)]
+pub struct Appearance {
+    pub accent: u32,
+    pub dark: bool,
+}
+
+thread_local! { static APPEARANCE_CACHE: Cell<Option<Appearance>> = const { Cell::new(None) }; }
+
+pub fn invalidate_appearance() { APPEARANCE_CACHE.set(None); }
+
+pub fn appearance() -> Appearance {
+    if let Some(appearance) = APPEARANCE_CACHE.get() {
+        return appearance;
+    }
+    let style = CFString::from_static_str("AppleInterfaceStyle");
+    let dark = unsafe {
+        let (app, user, host) = (
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost,
+        );
+        CFPreferencesSynchronize(app, user, host);
+        CFPreferencesCopyValue(&style, app, user, host)
+    }
+    .and_then(|value| value.downcast::<CFString>().ok())
+    .is_some_and(|value| *value == *CFString::from_static_str("Dark"));
+    let accent = NSColor::controlAccentColor()
+        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+        .map_or(0xff007aff, |c| {
+            u32::from_be_bytes(
+                [1., c.redComponent(), c.greenComponent(), c.blueComponent()]
+                    .map(|x| (x.clamp(0., 1.) * 255.).round() as u8),
+            )
+        });
+    let appearance = Appearance { accent, dark };
+    APPEARANCE_CACHE.set(Some(appearance));
+    appearance
+}
+
+unsafe extern "C-unwind" fn changed(
+    _: *mut CFNotificationCenter,
+    _: *mut c_void,
+    name: *const CFString,
+    _: *const c_void,
+    _: *const CFDictionary,
+) {
+    let Some(name) = (unsafe { name.as_ref() }) else { return };
+    let locked = *name == *CFString::from_static_str(LOCK);
+    let flags = if locked || *name == *CFString::from_static_str(UNLOCK) {
+        LOCKED.store(locked, Ordering::Release);
+        if locked {
+            FOCUS
+        } else {
+            FOCUS | ORDER | RESCAN | OVERVIEW
+        }
+    } else {
+        APPEARANCE
+    };
+    request(flags);
+}
+
+#[cfg(test)]
+#[test]
+fn notification_payload_boundaries() {
+    let decode = |id, bytes: &[u8]| {
+        let offset = NOTICES.iter().find(|event| event.0 == id)?.2?;
+        window_id(offset, bytes)
+    };
+    let mut payload = [0; 12];
+    payload[8..].copy_from_slice(&42u32.to_ne_bytes());
+    assert_eq!(decode(806, &42u32.to_ne_bytes()), Some(42));
+    assert_eq!(decode(1326, &payload), Some(42));
+    for len in 0..12 {
+        assert_eq!(decode(1325, &payload[..len]), None);
+    }
+    assert_eq!(decode(807, &[0; 3]), None);
+    assert_eq!(decode(1204, &payload), None);
+}
+
+#[cfg(test)]
+#[test]
+fn reused_id_survives_a_space_removal_after_creation() {
+    let mut changes = Changes::default();
+    for flags in [DESTROYED, CREATED, REMOVED] {
+        changes.push(WindowChange {
+            id: 42,
+            flags: flags | MEMBERSHIP,
+        });
+    }
+    let [change] = changes.windows.as_slice() else {
+        panic!("expected a single reconciliation")
+    };
+    assert_eq!(
+        change.flags & (DESTROYED | CREATED | REMOVED | REPLACED),
+        DESTROYED | REMOVED | REPLACED
+    );
 }
