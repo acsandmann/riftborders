@@ -79,8 +79,33 @@ impl BorderAppearance {
 struct Presentation {
     target: Target,
     appearance: BorderAppearance,
+    sublevel: i32,
     frame: CGRect,
     ring: CGRect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reorder {
+    None,
+    Order,
+    Force,
+}
+
+fn overlay_sublevel(target_sublevel: i32, below: bool, focused: bool) -> i32 {
+    if focused && !below {
+        target_sublevel.saturating_add(1)
+    } else {
+        target_sublevel
+    }
+}
+
+fn needs_reorder(was_visible: bool, reorder: Reorder, pinned: bool) -> bool {
+    !was_visible
+        || match reorder {
+            Reorder::None => false,
+            Reorder::Order => !pinned,
+            Reorder::Force => true,
+        }
 }
 
 fn argb_color(argb: u32) -> CFRetained<CGColor> {
@@ -116,7 +141,7 @@ enum RingContents {
 #[derive(Default)]
 pub struct Update {
     windows: Option<WindowTransaction>,
-    hide: Option<skylight::OrderOutBatch>,
+    stack: Option<skylight::Transaction>,
     layers: Option<LayerTransaction>,
 }
 
@@ -133,24 +158,70 @@ impl Update {
         })
     }
 
-    fn order_out(&mut self, wid: u32) -> bool {
-        let batch = match &mut self.hide {
-            Some(batch) => batch,
-            slot => {
-                let Some(batch) = skylight::OrderOutBatch::new() else {
-                    return false;
-                };
-                slot.insert(batch)
+    fn stack(&mut self) -> Option<&skylight::Transaction> {
+        if self.stack.is_none() {
+            self.stack = skylight::Transaction::new();
+        }
+        self.stack.as_ref()
+    }
+
+    fn set_layer(
+        &mut self,
+        window: &CgsWindow,
+        level: Option<i32>,
+        sublevel: Option<i32>,
+        desired_sublevel: i32,
+    ) -> Result<()> {
+        if let Some(tx) = self.stack() {
+            if let Some(level) = level {
+                tx.set_level(window.id(), level);
             }
+            if let Some(sublevel) = sublevel {
+                tx.set_sublevel(window.id(), sublevel);
+            }
+            return Ok(());
+        }
+        if let Some(level) = level {
+            window.set_level(level)?;
+            if desired_sublevel != 0 {
+                window.set_sublevel(desired_sublevel)?;
+            }
+        } else if let Some(sublevel) = sublevel {
+            window.set_sublevel(sublevel)?;
+        }
+        Ok(())
+    }
+
+    fn move_window(&mut self, window: &CgsWindow, origin: CGPoint) -> Result<()> {
+        if let Some(tx) = self.stack() {
+            tx.move_window(window.id(), origin);
+        } else {
+            self.windows()?.move_window(window, origin);
+        }
+        Ok(())
+    }
+
+    fn order_relative(&mut self, window: &CgsWindow, relative: u32, below: bool) -> Result<()> {
+        if let Some(tx) = self.stack() {
+            tx.order_relative(window.id(), relative, below);
+        } else {
+            self.windows()?.order_relative(window, relative, below);
+        }
+        Ok(())
+    }
+
+    fn order_out(&mut self, wid: u32) -> bool {
+        let Some(tx) = self.stack() else {
+            return false;
         };
-        batch.order_out(wid);
+        tx.order_out(wid);
         true
     }
 
     pub fn commit(self) {
         drop(self.layers);
-        if let Some(hide) = self.hide {
-            hide.commit();
+        if let Some(stack) = self.stack {
+            stack.commit();
         }
         if let Some(windows) = self.windows {
             windows.commit();
@@ -209,18 +280,23 @@ impl Border {
         mut target: Target,
         style: Style,
         paint: RenderPaint,
-        reorder: bool,
+        focused: bool,
+        reorder: Reorder,
         update: &mut Update,
     ) -> Result<()> {
         if !style.hidpi {
             target.scale = 1.;
         }
         let (appearance, outline) = BorderAppearance::layout(target, style, paint);
+        let sublevel = overlay_sublevel(target.sublevel, appearance.below, focused);
+        let pinned = sublevel > target.sublevel;
         let was_visible = self.visible;
         let old = self.presentation;
-        if old.is_some_and(|p| p.target == target && p.appearance == appearance) {
-            if !was_visible || reorder {
-                update.windows()?.order_relative(&self.window, target.id, appearance.below);
+        if old.is_some_and(|p| {
+            p.target == target && p.appearance == appearance && p.sublevel == sublevel
+        }) {
+            if needs_reorder(was_visible, reorder, pinned) {
+                update.order_relative(&self.window, target.id, appearance.below)?;
                 self.visible = true;
             }
             return Ok(());
@@ -258,14 +334,14 @@ impl Border {
             }
         }
         let level_changed = old.is_none_or(|p| p.target.level != target.level);
-        let sublevel_changed = old.is_none_or(|p| p.target.sublevel != target.sublevel);
-        if level_changed {
-            self.window.set_level(target.level)?;
-            if target.sublevel != 0 {
-                self.window.set_sublevel(target.sublevel)?;
-            }
-        } else if sublevel_changed {
-            self.window.set_sublevel(target.sublevel)?;
+        let sublevel_changed = old.is_none_or(|p| p.sublevel != sublevel);
+        if level_changed || sublevel_changed {
+            update.set_layer(
+                &self.window,
+                level_changed.then_some(target.level),
+                sublevel_changed.then_some(sublevel),
+                sublevel,
+            )?;
         }
         if scale_changed {
             self.surface.set_scale(target.scale)?;
@@ -291,30 +367,37 @@ impl Border {
                     || p.target.owner != target.owner
                     || p.target.level != target.level
                     || p.target.sublevel != target.sublevel
+                    || p.sublevel != sublevel
                     || p.appearance.below != appearance.below
             });
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
-        let order = stack_changed || reorder || space_changed;
+        let order = stack_changed || space_changed || needs_reorder(was_visible, reorder, pinned);
         let fast_moved = moved
             && !layer_changes
             && !order
             && skylight::move_overlay_on_display_seed(window.id(), frame.origin);
         if !fast_moved && (size_changed || moved || order) {
-            let tx = update.windows()?;
             if size_changed {
+                let tx = update.windows()?;
                 tx.set_rounded_frame(window, frame, 0.)?;
                 self.surface.set_bounds_in(tx, bounds);
-            } else if moved {
-                tx.move_window(window, frame.origin);
-            }
-            if order {
-                tx.order_relative(window, target.id, appearance.below);
+                if order {
+                    tx.order_relative(window, target.id, appearance.below);
+                }
+            } else {
+                if moved {
+                    update.move_window(window, frame.origin)?;
+                }
+                if order {
+                    update.order_relative(window, target.id, appearance.below)?;
+                }
             }
         }
         self.visible = true;
         self.presentation = Some(Presentation {
             target,
             appearance,
+            sublevel,
             frame,
             ring,
         });
@@ -508,5 +591,26 @@ mod tests {
                 assert_eq!(frame2.origin.y, frame1.origin.y - 23.);
             }
         }
+    }
+
+    #[test]
+    fn focused_above_border_pins_one_sublevel_above_target() {
+        assert_eq!(overlay_sublevel(0, false, true), 1);
+        assert_eq!(overlay_sublevel(-20, false, true), -19);
+        assert_eq!(overlay_sublevel(i32::MAX, false, true), i32::MAX);
+        // Unfocused and below-ordered borders remain at the target's sublevel.
+        assert_eq!(overlay_sublevel(0, false, false), 0);
+        assert_eq!(overlay_sublevel(-20, false, false), -20);
+        assert_eq!(overlay_sublevel(0, true, true), 0);
+        assert_eq!(overlay_sublevel(0, true, false), 0);
+    }
+
+    #[test]
+    fn pinned_above_border_skips_redundant_window_reorders() {
+        assert!(!needs_reorder(true, Reorder::Order, true));
+        assert!(needs_reorder(true, Reorder::Force, true));
+        assert!(needs_reorder(false, Reorder::None, true));
+        assert!(needs_reorder(true, Reorder::Order, false));
+        assert!(!needs_reorder(true, Reorder::None, false));
     }
 }

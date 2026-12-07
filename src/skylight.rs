@@ -186,10 +186,26 @@ impl Drop for OverlayRegistration {
     }
 }
 
-pub struct OrderOutBatch(CFRetained<CFType>);
+pub struct Transaction(CFRetained<CFType>);
 
-impl OrderOutBatch {
+impl Transaction {
     pub fn new() -> Option<Self> { unsafe { SLSTransactionCreate(*G_CONNECTION) }.map(Self) }
+
+    pub fn set_level(&self, wid: u32, level: i32) {
+        unsafe { SLSTransactionSetWindowLevel(&*self.0, wid, level) };
+    }
+
+    pub fn set_sublevel(&self, wid: u32, sublevel: i32) {
+        unsafe { SLSTransactionSetWindowSubLevel(&*self.0, wid, sublevel) };
+    }
+
+    pub fn move_window(&self, wid: u32, origin: CGPoint) {
+        unsafe { SLSTransactionMoveWindowWithGroup(&*self.0, wid, origin) };
+    }
+
+    pub fn order_relative(&self, wid: u32, relative: u32, below: bool) {
+        unsafe { SLSTransactionOrderWindow(&*self.0, wid, if below { -1 } else { 1 }, relative) };
+    }
 
     pub fn order_out(&self, wid: u32) { unsafe { SLSTransactionOrderWindow(&*self.0, wid, 0, 0) }; }
 
@@ -257,6 +273,9 @@ unsafe extern "C" {
     ) -> i32;
     pub fn SLSRequestNotificationsForWindows(cid: i32, windows: *const u32, count: i32) -> i32;
     pub fn SLSTransactionCreate(cid: i32) -> NullableRetained;
+    pub fn SLSTransactionSetWindowLevel(tx: *const CFType, wid: u32, level: i32);
+    pub fn SLSTransactionSetWindowSubLevel(tx: *const CFType, wid: u32, sublevel: i32);
+    pub fn SLSTransactionMoveWindowWithGroup(tx: *const CFType, wid: u32, point: CGPoint);
     pub fn SLSTransactionOrderWindow(tx: *const CFType, wid: u32, order: i32, relative: u32);
     pub fn SLSTransactionCommit(tx: *const CFType, options: u32);
 }

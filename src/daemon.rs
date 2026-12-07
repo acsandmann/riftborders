@@ -502,13 +502,19 @@ impl State {
                 && target.scale > 0.
                 && !self.overview.covers(target.frame)
                 && !maximized(target.frame, &areas);
-            let reorder = (flags | desktop_order) & (ORDER | MEMBERSHIP) != 0;
+            let reorder = if flags & MEMBERSHIP != 0 || desktop_order & ORDER != 0 {
+                border::Reorder::Force
+            } else if flags & ORDER != 0 {
+                border::Reorder::Order
+            } else {
+                border::Reorder::None
+            };
             let result = if visible {
                 match self.borders.entry(id) {
                     Entry::Occupied(e) => Ok(e.into_mut()),
                     Entry::Vacant(e) => border::Border::new(&mut update).map(|b| e.insert(b)),
                 }
-                .and_then(|b| b.show(*target, style, paint, reorder, &mut update))
+                .and_then(|b| b.show(*target, style, paint, focused, reorder, &mut update))
             } else {
                 self.borders.get_mut(&id).map_or(Ok(()), |native| native.hide(&mut update))
             };
