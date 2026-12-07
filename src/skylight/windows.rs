@@ -3,6 +3,7 @@ use objc2_core_graphics::*;
 use super::displays::{
     DisplayMetrics, MarkerCandidate, MissionControl, display_for, with_displays,
 };
+use super::sublevel::window_sublevel;
 use super::*;
 
 fn cf_ids(ids: impl IntoIterator<Item = u32>) -> CFRetained<WindowIds> {
@@ -267,7 +268,7 @@ impl Window<'_> {
             scale: display.scale,
             radius: corner_radius(iter, index),
             level: self.level(),
-            sublevel: unsafe { SLSGetWindowSubLevel(*G_CONNECTION, id) },
+            sublevel: window_sublevel(id),
         }))
     }
 }
@@ -452,11 +453,8 @@ pub fn refresh_targets_batch(
             let frame = (flags & super::GEOMETRY != 0)
                 .then(|| unsafe { SLSWindowIteratorGetBounds(window.iter) });
             let radius = corner_radius(window.iter, window.index);
-            let order = (flags & super::ORDER != 0).then(|| {
-                (window.level(), unsafe {
-                    SLSGetWindowSubLevel(*G_CONNECTION, window.id)
-                })
-            });
+            let order =
+                (flags & super::ORDER != 0).then(|| (window.level(), window_sublevel(window.id)));
             with_target(window.id, &mut |target| {
                 seen += 1;
                 if let Some(frame) = frame {
@@ -501,7 +499,7 @@ pub fn refresh_target(
             return false;
         };
         target.level = level;
-        target.sublevel = unsafe { SLSGetWindowSubLevel(*G_CONNECTION, target.id) };
+        target.sublevel = window_sublevel(target.id);
     }
     ok
 }

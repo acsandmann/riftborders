@@ -10,6 +10,7 @@ use objc2_core_foundation::{
 
 mod displays;
 mod events;
+mod sublevel;
 mod windows;
 
 pub use displays::{
