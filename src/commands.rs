@@ -177,33 +177,32 @@ impl CommandSocket {
         Ok(bound)
     }
 
-    pub fn serve(&self, command: impl FnOnce(&str) -> Result<String>) {
+    pub fn serve(&self, mut command: impl FnMut(&str) -> Result<String>) {
         let mut bytes = [0; LIMIT + 1];
-        let Ok((count, from)) = self.socket.recv_from(&mut bytes) else {
-            return;
-        };
-        let Some(from) = from.as_pathname().filter(|p| p.parent() == self.path.parent()) else {
-            return;
-        };
-        let result = if (1..=LIMIT).contains(&count) {
-            std::str::from_utf8(&bytes[..count]).map_err(Into::into).and_then(command)
-        } else {
-            Err("invalid command length".into())
-        };
-        let (prefix, mut message) = match result {
-            Ok(message) => ('+', message),
-            Err(error) => ('-', error.to_string()),
-        };
-        let reply = if message.len() < LIMIT {
-            message.insert(0, prefix);
-            message.as_str()
-        } else {
-            "-daemon response too large"
-        };
-        if let Err(error) = self.socket.send_to(reply.as_bytes(), from)
-            && !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
-        {
-            eprintln!("riftborders: sending command reply: {error}");
+        while let Ok((count, from)) = self.socket.recv_from(&mut bytes) {
+            let Some(from) = from.as_pathname().filter(|p| p.parent() == self.path.parent()) else {
+                continue;
+            };
+            let result = if (1..=LIMIT).contains(&count) {
+                std::str::from_utf8(&bytes[..count]).map_err(Into::into).and_then(&mut command)
+            } else {
+                Err("invalid command length".into())
+            };
+            let (prefix, mut message) = match result {
+                Ok(message) => ('+', message),
+                Err(error) => ('-', error.to_string()),
+            };
+            let reply = if message.len() < LIMIT {
+                message.insert(0, prefix);
+                message.as_str()
+            } else {
+                "-daemon response too large"
+            };
+            if let Err(error) = self.socket.send_to(reply.as_bytes(), from)
+                && !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+            {
+                eprintln!("riftborders: sending command reply: {error}");
+            }
         }
     }
 }

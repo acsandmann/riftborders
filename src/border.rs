@@ -28,11 +28,11 @@ fn inset(r: CGRect, distance: f64) -> CGRect {
     )
 }
 
-fn exterior(r: CGRect, width: f64, scale: f64) -> CGRect {
-    let x = ((r.origin.x - width) * scale).floor() / scale;
-    let y = ((r.origin.y - width) * scale).floor() / scale;
-    let right = ((r.origin.x + r.size.width + width) * scale).ceil() / scale;
-    let bottom = ((r.origin.y + r.size.height + width) * scale).ceil() / scale;
+fn exterior(r: CGRect, width: f64) -> CGRect {
+    let x = (r.origin.x - width).floor();
+    let y = (r.origin.y - width).floor();
+    let right = (r.origin.x + r.size.width + width).ceil();
+    let bottom = (r.origin.y + r.size.height + width).ceil();
     rect(x, y, right - x, bottom - y)
 }
 
@@ -104,6 +104,7 @@ pub struct Border {
     fill: Option<Retained<CALayer>>,
     ring_contents: RingContents,
     presentation: Option<Presentation>,
+    visible: bool,
 }
 
 enum RingContents {
@@ -115,6 +116,7 @@ enum RingContents {
 #[derive(Default)]
 pub struct Update {
     windows: Option<WindowTransaction>,
+    hide: Option<skylight::OrderOutBatch>,
     layers: Option<LayerTransaction>,
 }
 
@@ -131,8 +133,25 @@ impl Update {
         })
     }
 
+    fn order_out(&mut self, wid: u32) -> bool {
+        let batch = match &mut self.hide {
+            Some(batch) => batch,
+            slot => {
+                let Some(batch) = skylight::OrderOutBatch::new() else {
+                    return false;
+                };
+                slot.insert(batch)
+            }
+        };
+        batch.order_out(wid);
+        true
+    }
+
     pub fn commit(self) {
         drop(self.layers);
+        if let Some(hide) = self.hide {
+            hide.commit();
+        }
         if let Some(windows) = self.windows {
             windows.commit();
         }
@@ -171,13 +190,16 @@ impl Border {
             fill: None,
             ring_contents: RingContents::Empty,
             presentation: None,
+            visible: false,
         })
     }
 
     pub fn hide(&mut self, update: &mut Update) -> Result<()> {
-        if self.presentation.take().is_some() {
-            update.layers();
-            self.order_out()?;
+        if self.visible {
+            self.visible = false;
+            if !update.order_out(self.window.id()) {
+                self.window.order_out()?;
+            }
         }
         Ok(())
     }
@@ -194,20 +216,17 @@ impl Border {
             target.scale = 1.;
         }
         let (appearance, outline) = BorderAppearance::layout(target, style, paint);
+        let was_visible = self.visible;
         let old = self.presentation;
         if old.is_some_and(|p| p.target == target && p.appearance == appearance) {
-            if reorder {
-                // Restore stacking without opening a geometry transaction.
-                if appearance.below {
-                    self.window.order_below(Some(target.id))?;
-                } else {
-                    self.window.order_above(Some(target.id))?;
-                }
+            if !was_visible || reorder {
+                update.windows()?.order_relative(&self.window, target.id, appearance.below);
+                self.visible = true;
             }
             return Ok(());
         }
 
-        let frame = exterior(outline, appearance.paint.padding(), target.scale);
+        let frame = exterior(outline, appearance.paint.padding());
         let size_changed = old.is_none_or(|p| p.frame.size != frame.size);
         let scale_changed = old.is_none_or(|p| p.target.scale != target.scale);
         let space_changed =
@@ -217,19 +236,20 @@ impl Border {
                 || p.appearance.background != appearance.background
         });
         let ring = layer_coordinates(frame, outline);
-        let layer_changes = space_changed
+        let layer_changes = old.is_none()
             || scale_changed
             || size_changed
-            || old.is_none_or(|p| p.appearance != appearance || p.ring != ring);
+            || old.is_some_and(|p| p.appearance != appearance || p.ring != ring);
         if layer_changes {
             update.layers();
         }
 
         if space_changed {
-            if old.is_some() {
-                self.order_out()?;
+            if was_visible {
+                self.visible = false;
+                self.window.order_out()?;
             }
-            if !target.sticky && old.is_none_or(|p| p.target.sticky) {
+            if !target.sticky && old.is_some_and(|p| p.target.sticky) {
                 self.window.clear_tags(STICKY)?;
             }
             skylight::move_to_space(self.window.id(), target.space)?;
@@ -237,15 +257,14 @@ impl Border {
                 self.window.set_tags(STICKY)?;
             }
         }
-        let stack_changed = old.is_none_or(|p| {
-            p.target.id != target.id
-                || p.target.owner != target.owner
-                || p.target.level != target.level
-                || p.target.sublevel != target.sublevel
-                || p.appearance.below != appearance.below
-        });
-        if stack_changed {
+        let level_changed = old.is_none_or(|p| p.target.level != target.level);
+        let sublevel_changed = old.is_none_or(|p| p.target.sublevel != target.sublevel);
+        if level_changed {
             self.window.set_level(target.level)?;
+            if target.sublevel != 0 {
+                self.window.set_sublevel(target.sublevel)?;
+            }
+        } else if sublevel_changed {
             self.window.set_sublevel(target.sublevel)?;
         }
         if scale_changed {
@@ -260,10 +279,20 @@ impl Border {
         if layer_changes {
             self.root.setFrame(bounds);
             self.layout(ring, frame, target, appearance);
-            self.root.setHidden(false);
+            if old.is_none() {
+                self.root.setHidden(false);
+            }
         }
 
         let window = &self.window;
+        let stack_changed = !was_visible
+            || old.is_none_or(|p| {
+                p.target.id != target.id
+                    || p.target.owner != target.owner
+                    || p.target.level != target.level
+                    || p.target.sublevel != target.sublevel
+                    || p.appearance.below != appearance.below
+            });
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
         let order = stack_changed || reorder || space_changed;
         let fast_moved = moved
@@ -282,6 +311,7 @@ impl Border {
                 tx.order_relative(window, target.id, appearance.below);
             }
         }
+        self.visible = true;
         self.presentation = Some(Presentation {
             target,
             appearance,
@@ -382,11 +412,6 @@ impl Border {
             fill.setCornerRadius(appearance.fill_radius);
         }
     }
-
-    fn order_out(&self) -> Result<()> {
-        self.root.setHidden(true);
-        Ok(self.window.order_out()?)
-    }
 }
 
 #[cfg(test)]
@@ -436,11 +461,52 @@ mod tests {
     fn exterior_never_encroaches_on_content() {
         for scale in [1., 2.] {
             let r = CGRect::new(CGPoint::new(-10.25, 5.25), CGSize::new(100.5, 200.5));
-            let o = exterior(r, 3., scale);
+            let o = exterior(r, 3.);
             assert!(o.origin.x + 3. <= r.origin.x);
             assert!(o.origin.y + 3. <= r.origin.y);
             assert!(o.origin.x + o.size.width - 3. >= r.origin.x + r.size.width);
+            assert_eq!(o.origin.x, o.origin.x.trunc());
+            assert_eq!(o.origin.y, o.origin.y.trunc());
             assert_eq!(o.size.width * scale, (o.size.width * scale).round());
+        }
+    }
+
+    #[test]
+    fn integer_moves_preserve_ring_offset_and_integer_origin() {
+        for placement in [Placement::Inside, Placement::Center, Placement::Outside] {
+            for width in [1., 2., 3., 4.] {
+                let mut style = crate::Config::default().style;
+                style.placement = placement;
+                style.width = width;
+                let paint = style.paint(true);
+                let base = Target {
+                    id: 1,
+                    owner: 1,
+                    sticky: false,
+                    space: 1,
+                    frame: rect(100., 200., 400., 300.),
+                    scale: 2.,
+                    radius: Some(12.),
+                    level: 0,
+                    sublevel: 0,
+                };
+                let (app1, out1) = BorderAppearance::layout(base, style, paint);
+                let frame1 = exterior(out1, app1.paint.padding());
+                let ring1 = layer_coordinates(frame1, out1);
+                assert_eq!(frame1.origin.x, frame1.origin.x.trunc());
+                assert_eq!(frame1.origin.y, frame1.origin.y.trunc());
+
+                let mut moved = base;
+                moved.frame.origin.x += 17.;
+                moved.frame.origin.y -= 23.;
+                let (app2, out2) = BorderAppearance::layout(moved, style, paint);
+                let frame2 = exterior(out2, app2.paint.padding());
+                let ring2 = layer_coordinates(frame2, out2);
+                assert_eq!(frame1.size, frame2.size);
+                assert_eq!(ring1, ring2);
+                assert_eq!(frame2.origin.x, frame1.origin.x + 17.);
+                assert_eq!(frame2.origin.y, frame1.origin.y - 23.);
+            }
         }
     }
 }

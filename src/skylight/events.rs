@@ -12,7 +12,7 @@ use objc2_core_graphics::{
 use super::{
     G_CONNECTION, SLEventCreateNextEvent, SLSGetEventPort, SLSRegisterConnectionNotifyProc,
     SLSRegisterNotifyProc, SLSRemoveConnectionNotifyProc, SLSRemoveNotifyProc,
-    SLSRequestNotificationsForWindows, is_own,
+    SLSRequestNotificationsForWindows, is_own, is_own_main,
 };
 
 pub const GEOMETRY: u32 = 1 << 0;
@@ -120,6 +120,11 @@ static PENDING: std::sync::Mutex<Changes> = std::sync::Mutex::new(Changes {
     windows: Vec::new(),
 });
 
+thread_local! {
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
+    static DRAIN_WOKE: Cell<bool> = const { Cell::new(false) };
+}
+
 fn enqueue(bits: u32, window: Option<WindowChange>) {
     let mut pending = PENDING.lock().unwrap();
     let wake = pending.desktop == 0 && pending.windows.is_empty();
@@ -127,10 +132,13 @@ fn enqueue(bits: u32, window: Option<WindowChange>) {
     if let Some(window) = window {
         pending.push(window);
     }
-    // A native callback can run inside a Mach-port drain. Post a main-queue
-    // source so the outer event pump always returns to process this batch.
     if wake {
-        dispatch2::DispatchQueue::main().exec_async(|| {});
+        if DRAINING.get() {
+            DRAIN_WOKE.set(true);
+        } else {
+            // Post a main-queue source so the outer event pump wakes for cross-thread callbacks.
+            dispatch2::DispatchQueue::main().exec_async(|| {});
+        }
     }
 }
 
@@ -198,7 +206,12 @@ extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, context
     };
     let motion = MOTION.load(Ordering::Relaxed);
     let focused = id == motion as u32;
-    if flags & GEOMETRY != 0 && !focused && motion & TRACK_INACTIVE == 0 || is_own(id) {
+    let own = if DRAINING.get() {
+        is_own_main(id)
+    } else {
+        is_own(id)
+    };
+    if flags & GEOMETRY != 0 && !focused && motion & TRACK_INACTIVE == 0 || own {
         return;
     }
     if TRACE.load(Ordering::Relaxed) {
@@ -229,7 +242,15 @@ unsafe extern "C-unwind" fn drain_events(
     _: *mut c_void,
 ) {
     // Dequeuing native events also delivers connection notification callbacks.
+    DRAINING.set(true);
+    DRAIN_WOKE.set(false);
     while unsafe { SLEventCreateNextEvent(*G_CONNECTION) }.is_some() {}
+    DRAINING.set(false);
+    if DRAIN_WOKE.replace(false)
+        && let Some(runloop) = CFRunLoop::current()
+    {
+        runloop.stop();
+    }
 }
 
 pub struct EventPort(CFRetained<CFMachPort>);

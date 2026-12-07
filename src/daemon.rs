@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
 use objc2_core_foundation::CFRunLoop;
@@ -50,13 +50,23 @@ struct State {
     borders: HashMap<u32, border::Border>,
     overrides: HashMap<u32, Override>,
     inspect_ids: Vec<u32>,
+    refresh_batch: Vec<(u32, u32)>,
     deferred: u32,
+    deferred_deadline: Option<Instant>,
+    retry_attempt: u8,
 }
 
 impl State {
     fn update(&mut self, changes: &mut Changes) {
         let deferred = changes.any(DEFERRED);
-        if deferred {
+        changes.desktop &= !DEFERRED;
+        let has_live = changes.desktop != 0 || !changes.windows.is_empty();
+        if deferred
+            && self
+                .deferred_deadline
+                .is_some_and(|deadline| Instant::now() + Duration::from_millis(2) >= deadline)
+        {
+            self.deferred_deadline = None;
             changes.desktop |= std::mem::take(&mut self.deferred);
         }
         changes.windows.retain_mut(|event| {
@@ -71,6 +81,9 @@ impl State {
             return;
         }
 
+        if has_live {
+            self.retry_attempt = 0;
+        }
         let drawable = self.config.enabled && desktop_awake();
         let previous = self.focus.id;
         self.revision += 1;
@@ -78,7 +91,7 @@ impl State {
         if changes.desktop != 0
             || changes.windows.iter().any(|event| event.flags & !(GEOMETRY | RESIZED) != 0)
         {
-            retry = self.refresh_desktop(changes, drawable);
+            retry = self.refresh_desktop(changes, drawable, deferred);
             if changes.any(INVALIDATE) || !self.config.enabled {
                 self.borders.clear();
             }
@@ -86,11 +99,26 @@ impl State {
         if self.config.enabled {
             retry |= self.draw_borders(changes, previous, drawable);
         }
-        if !deferred && drawable && changes.any(FOCUS | RESCAN | ORDER) {
-            retry |= FOCUS;
+        let mut next_flags = 0;
+        let mut delay = None;
+        if retry != 0 && self.retry_attempt < 4 {
+            const BACKOFF_MS: [u64; 4] = [16, 32, 64, 120];
+            let ms = BACKOFF_MS[self.retry_attempt as usize];
+            self.retry_attempt += 1;
+            next_flags |= retry;
+            delay = Some(Duration::from_millis(ms));
         }
-        if !deferred && retry != 0 {
-            self.schedule(retry);
+        if has_live && drawable && changes.any(FOCUS | RESCAN | ORDER) {
+            next_flags |= FOCUS;
+            let settle = if self.focus.id == previous && changes.any(FOCUS) {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(40)
+            };
+            delay = Some(delay.map_or(settle, |d| d.min(settle)));
+        }
+        if let Some(delay) = delay {
+            self.schedule(next_flags, delay);
         }
     }
 
@@ -101,12 +129,15 @@ impl State {
         });
     }
 
-    fn schedule(&mut self, flags: u32) {
-        if self.deferred == 0 {
-            let when = Duration::from_millis(40).try_into().unwrap();
+    fn schedule(&mut self, flags: u32, delay: Duration) {
+        let deadline = Instant::now() + delay;
+        let need_timer = self.deferred_deadline.is_none_or(|existing| deadline < existing);
+        self.deferred |= flags;
+        if need_timer {
+            self.deferred_deadline = Some(deadline);
+            let when = delay.try_into().unwrap();
             DispatchQueue::main().after(when, || request(DEFERRED)).unwrap();
         }
-        self.deferred |= flags;
     }
 
     fn command(&mut self, message: &str) -> Result<String> {
@@ -126,6 +157,7 @@ impl State {
             }
             Some(Request::Reload) => {
                 self.config = self.source.read()?;
+                invalidate_app_cache();
                 self.resolve_overrides()?;
             }
             Some(Request::Enable(enabled)) => self.config.enabled = enabled,
@@ -135,6 +167,7 @@ impl State {
             None => match Update::parse(message.split_terminator('\0'))? {
                 Update::Global(settings) => {
                     self.config.apply(settings)?;
+                    invalidate_app_cache();
                     self.resolve_overrides()?;
                 }
                 Update::Window(id, patch) => {
@@ -170,7 +203,7 @@ impl State {
         Ok(())
     }
 
-    fn refresh_desktop(&mut self, changes: &mut Changes, drawable: bool) -> u32 {
+    fn refresh_desktop(&mut self, changes: &mut Changes, drawable: bool, deferred: bool) -> u32 {
         let mut retry = 0;
         if changes.any(APPEARANCE) {
             invalidate_appearance();
@@ -178,6 +211,9 @@ impl State {
         }
         if changes.any(DISPLAYS_CHANGED) {
             invalidate_displays();
+        }
+        if changes.any(LOST_LIFECYCLE | INVALIDATE) {
+            invalidate_process_cache();
         }
         if changes.any(LOST_LIFECYCLE) {
             // A WID and owner cannot prove identity after a missed close.
@@ -187,6 +223,7 @@ impl State {
         }
         let rescan = changes.any(RESCAN);
         if rescan {
+            invalidate_work_areas();
             if let Some(spaces) = visible_spaces() {
                 self.spaces = spaces;
             } else {
@@ -205,6 +242,16 @@ impl State {
         for &WindowChange { id, flags } in &changes.windows {
             let membership = flags & MEMBERSHIP != 0;
             let focused = previous == Some(id);
+            let sibling = || self.focus.siblings.binary_search(&id).is_ok();
+            if flags == (REMOVED | MEMBERSHIP)
+                && !focused
+                && !self.windows.contains_key(&id)
+                && !self.overrides.contains_key(&id)
+                && !self.overview.tracks(id)
+                && !sibling()
+            {
+                continue;
+            }
             changes.desktop |= flags & MEMBERSHIP;
             if flags & DESTROYED != 0 {
                 self.windows.remove(&id);
@@ -217,7 +264,6 @@ impl State {
                     continue;
                 }
             }
-            let sibling = || self.focus.siblings.binary_search(&id).is_ok();
             if membership
                 && (focused
                     || sibling()
@@ -234,13 +280,25 @@ impl State {
         }
 
         let spaces_ready = retry & RESCAN == 0;
-        let overview_scan = rescan || changes.any(DEFERRED) && changes.any(OVERVIEW);
-        let snapshot = overview_scan.then(onscreen_windows).flatten();
-        if overview_scan && snapshot.is_none() {
+        let overview_scan = rescan || (deferred && changes.any(OVERVIEW));
+        let collect_targets = drawable && spaces_ready && full;
+        let scan = overview_scan
+            .then(|| {
+                scan_onscreen(
+                    &self.config,
+                    &self.spaces,
+                    &self.overview,
+                    changes,
+                    collect_targets,
+                )
+            })
+            .flatten();
+        if overview_scan && scan.is_none() {
             retry |= if rescan { RESCAN } else { OVERVIEW };
         }
         if changes.any(OVERVIEW | RESCAN | MEMBERSHIP) {
-            let (changed, pending) = self.overview.update(snapshot.as_deref(), changes);
+            let markers = scan.as_ref().map(|scan| scan.markers.as_slice());
+            let (changed, pending) = self.overview.update(markers, changes);
             if changed {
                 changes.desktop |= ORDER | FOCUS;
             }
@@ -255,35 +313,41 @@ impl State {
             if select_focus && selection.is_none() {
                 retry |= FOCUS;
             }
-            if rescan && !full {
-                self.inspect_ids.extend(self.overrides.keys().copied());
-            }
-            let inventory = snapshot.as_deref().filter(|_| full);
-            if inventory.is_none()
-                && let Some(id) = self.focus.id
-                && selection.as_ref().is_some_and(|selected| selected.focus.id != Some(id))
-                && (inactive || self.overrides.contains_key(&id))
-                && self.windows.contains_key(&id)
-                && !self.inspect_ids.contains(&id)
-            {
-                // A former focus target needs to pass the inactive visibility check.
-                self.inspect_ids.push(id);
-            }
-            let ids = inventory
-                .or_else(|| (!self.inspect_ids.is_empty()).then_some(self.inspect_ids.as_slice()));
-            if let Some(ids) = ids {
-                let focused_id = selection.as_ref().and_then(|selected| selected.focus.id);
-                let ids = ids.iter().copied().filter(|&id| Some(id) != focused_id);
-                if let Some(targets) = visible_windows(&self.config, &self.spaces, ids) {
+            if full {
+                if let Some(targets) = scan.and_then(|scan| scan.targets) {
                     for target in targets {
                         self.observe(target);
                     }
-                    self.windows.retain(|id, w| {
-                        w.observed == self.revision
-                            || (inventory.is_none() && !self.inspect_ids.contains(id))
-                    });
+                    self.windows.retain(|_, w| w.observed == self.revision);
                 } else {
                     retry |= RESCAN;
+                }
+            } else {
+                if rescan {
+                    self.inspect_ids.extend(self.overrides.keys().copied());
+                }
+                if let Some(id) = self.focus.id
+                    && selection.as_ref().is_some_and(|selected| selected.focus.id != Some(id))
+                    && (inactive || self.overrides.contains_key(&id))
+                    && self.windows.contains_key(&id)
+                    && !self.inspect_ids.contains(&id)
+                {
+                    // A former focus target needs to pass the inactive visibility check.
+                    self.inspect_ids.push(id);
+                }
+                if !self.inspect_ids.is_empty() {
+                    let focused_id = selection.as_ref().and_then(|selected| selected.focus.id);
+                    let ids = self.inspect_ids.iter().copied().filter(|&id| Some(id) != focused_id);
+                    if let Some(targets) = visible_windows(&self.config, &self.spaces, ids) {
+                        for target in targets {
+                            self.observe(target);
+                        }
+                        self.windows.retain(|id, w| {
+                            w.observed == self.revision || !self.inspect_ids.contains(id)
+                        });
+                    } else {
+                        retry |= RESCAN;
+                    }
                 }
             }
             if let Some(selection) = selection {
@@ -330,12 +394,26 @@ impl State {
                     style.draws(style.paint(Some(id) == focus))
                 })
             };
-            if let Some(id) = focus.filter(|id| needed(*id) && !self.borders.contains_key(id))
-                && let Some((_, spare)) = self.borders.extract_if(|&id, _| !needed(id)).next()
-            {
-                self.borders.insert(id, spare);
+            let mut spares: Vec<_> = self
+                .borders
+                .extract_if(|&id, _| !needed(id))
+                .map(|(_, border)| border)
+                .collect();
+            if !spares.is_empty() {
+                if let Some(id) = focus.filter(|&id| needed(id) && !self.borders.contains_key(&id))
+                    && let Some(spare) = spares.pop()
+                {
+                    self.borders.insert(id, spare);
+                }
+                if !spares.is_empty() {
+                    for &id in self.windows.keys() {
+                        if needed(id) && !self.borders.contains_key(&id) {
+                            let Some(spare) = spares.pop() else { break };
+                            self.borders.insert(id, spare);
+                        }
+                    }
+                }
             }
-            self.borders.retain(|&id, _| needed(id));
         }
         let areas = (drawable && self.config.suppress_maximized)
             .then(work_areas)
@@ -344,6 +422,60 @@ impl State {
         let mut retry = 0;
         let focus_changed = previous != focus;
         let broad = !drawable || changes.any(ORDER | RESCAN | OVERVIEW | SUBSCRIPTIONS);
+        let focus_flags = |id| match Some(id) {
+            _ if !focus_changed => 0,
+            id if previous == id => GEOMETRY | ORDER,
+            id if focus == id => ORDER,
+            _ => 0,
+        };
+
+        self.refresh_batch.clear();
+        if drawable && corner_radius_available() {
+            let mut enqueue_refresh = |id: u32, window: &Window, flags: u32, desktop_order: u32| {
+                if window.observed == self.revision {
+                    return;
+                }
+                let style = style_for(self.config.style, &self.overrides, &window.target);
+                if !style.draws(style.paint(Some(id) == focus)) {
+                    return;
+                }
+                if style.radius.is_none() && flags & (RESIZED | ORDER) != 0 {
+                    self.refresh_batch.push((id, flags | desktop_order));
+                }
+            };
+            if broad {
+                let order = changes.desktop & ORDER;
+                for (&id, window) in &self.windows {
+                    enqueue_refresh(id, window, changes.window_flags(id) | focus_flags(id), order);
+                }
+            } else {
+                let extra = focus
+                    .into_iter()
+                    .chain(previous.filter(|_| focus_changed))
+                    .filter(|id| changes.desktop != 0 && changes.window_flags(*id) == 0);
+                let pending = changes.windows.iter().map(|event| (event.id, event.flags));
+                for (id, flags) in pending.chain(extra.map(|id| (id, 0))) {
+                    if let Some(window) = self.windows.get(&id) {
+                        enqueue_refresh(id, window, flags | focus_flags(id), 0);
+                    }
+                }
+            }
+            if !self.refresh_batch.is_empty() {
+                if !refresh_targets_batch(&self.spaces, &self.refresh_batch, |id, apply| {
+                    if let Some(window) = self.windows.get_mut(&id) {
+                        apply(&mut window.target);
+                    }
+                }) {
+                    retry |= RESCAN;
+                }
+                for &(id, _) in &self.refresh_batch {
+                    if let Some(window) = self.windows.get_mut(&id) {
+                        window.observed = self.revision;
+                    }
+                }
+            }
+        }
+
         let mut draw = |window: &mut Window, flags: u32, desktop_order: u32| {
             let target = &mut window.target;
             let id = target.id;
@@ -385,12 +517,6 @@ impl State {
                 self.borders.remove(&id);
                 retry |= RESCAN;
             }
-        };
-        let focus_flags = |id| match Some(id) {
-            _ if !focus_changed => 0,
-            id if previous == id => GEOMETRY | ORDER,
-            id if focus == id => ORDER,
-            _ => 0,
         };
         if broad {
             let order = changes.desktop & ORDER;

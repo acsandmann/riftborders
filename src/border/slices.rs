@@ -74,7 +74,11 @@ pub(super) struct TextureKey {
     pixels: [usize; 2],
     edges: [usize; 2],
 }
-thread_local! { static CACHE: RefCell<VecDeque<(TextureKey, CFRetained<CGImage>)>> = const { RefCell::new(VecDeque::new()) }; }
+thread_local! {
+    static CACHE: RefCell<VecDeque<(TextureKey, CFRetained<CGImage>)>> =
+        const { RefCell::new(VecDeque::new()) };
+    static RGB_SPACE: RefCell<Option<CFRetained<CGColorSpace>>> = const { RefCell::new(None) };
+}
 impl TextureKey {
     pub(super) fn new(size: CGSize, stroke: Stroke) -> Option<Self> {
         let Stroke { extent, width, pad, scale, .. } = stroke;
@@ -99,7 +103,7 @@ impl TextureKey {
                 let Some(image) = self.render() else { return false };
                 let mut bytes =
                     self.bytes() + cache.iter().map(|(key, _)| key.bytes()).sum::<usize>();
-                while cache.len() == 8 || bytes > 1024 * 1024 {
+                while cache.len() == 32 || bytes > 4 * 1024 * 1024 {
                     bytes -= cache.pop_front().expect("one texture fits the cache").0.bytes();
                 }
                 cache.push_back((self, image));
@@ -120,7 +124,12 @@ impl TextureKey {
 
     fn render(self) -> Option<CFRetained<CGImage>> {
         let [w, h] = self.pixels;
-        let space = CGColorSpace::new_device_rgb()?;
+        let space = RGB_SPACE.with_borrow_mut(|cached| {
+            if cached.is_none() {
+                *cached = CGColorSpace::new_device_rgb();
+            }
+            cached.clone()
+        })?;
         let context = unsafe {
             CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, Some(&space), 1)
         }?;
