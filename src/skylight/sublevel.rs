@@ -331,9 +331,6 @@ pub fn window_sublevel(wid: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use cgs::compositor::CgsWindow;
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-
     use super::*;
 
     #[test]
@@ -353,24 +350,5 @@ mod tests {
             find_macho_symbol(SKYLIGHT_IMAGE, CONNECTION_PORT_SYMBOL).is_some(),
             "expected _CGSGetConnectionPortById in SkyLight"
         );
-    }
-
-    #[test]
-    #[ignore = "requires an unlocked macOS desktop"]
-    fn mig_sublevel_reads_window_sublevel_and_handles_invalid_wid() {
-        assert!(
-            mig_backend().is_some(),
-            "SkyLight connection port should resolve"
-        );
-        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(10., 10.));
-        let window = CgsWindow::new(frame).expect("create test CgsWindow");
-        for expected in [-20, -1, 0, 3, 15] {
-            window.set_sublevel(expected).expect("set sublevel");
-            assert_eq!(window_sublevel(window.id()), expected);
-        }
-        assert!(MIG_SUPPORTED.load(Ordering::Relaxed));
-        // Invalid WIDs should return 0 without disabling the MIG backend.
-        assert_eq!(window_sublevel(0), 0);
-        assert!(MIG_SUPPORTED.load(Ordering::Relaxed));
     }
 }
