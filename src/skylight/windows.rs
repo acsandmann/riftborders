@@ -6,6 +6,9 @@ use super::displays::{
 use super::sublevel::window_sublevel;
 use super::*;
 
+const QUERY_BASIC: i32 = 2;
+const QUERY_WITH_SPACES: i32 = 6; // Include window space memberships inline.
+
 fn cf_ids(ids: impl IntoIterator<Item = u32>) -> CFRetained<WindowIds> {
     let mut iter = ids.into_iter().map(|id| CFNumber::new_i32(id as i32));
     match (iter.next(), iter.next()) {
@@ -107,13 +110,33 @@ pub fn visible_spaces() -> Option<Spaces> {
     spaces.finish()
 }
 
-pub(super) fn query_ids(ids: impl IntoIterator<Item = u32>) -> Option<CFRetained<CFType>> {
-    query_windows(&cf_ids(ids))
+fn query_ids(ids: impl IntoIterator<Item = u32>, flags: i32) -> Option<CFRetained<CFType>> {
+    let query = unsafe { SLSWindowQueryWindows(*G_CONNECTION, &cf_ids(ids), flags) }?;
+    unsafe { SLSWindowQueryResultCopyWindows(&*query) }
 }
 
-fn query_windows(ids: &WindowIds) -> Option<CFRetained<CFType>> {
-    let query = unsafe { SLSWindowQueryWindows(*G_CONNECTION, ids, 2) }?;
-    unsafe { SLSWindowQueryResultCopyWindows(&*query) }
+type FocusQueryCache = (i32, Vec<(u64, bool)>, CFRetained<CFType>);
+
+thread_local! {
+    static ONSCREEN_QUERY: RefCell<Option<CFRetained<CFType>>> = const { RefCell::new(None) };
+    static FOCUS_QUERY: RefCell<Option<FocusQueryCache>> = const { RefCell::new(None) };
+}
+
+pub(super) fn invalidate_query_cache() { FOCUS_QUERY.with_borrow_mut(|cached| *cached = None); }
+
+type IterSpaceApi = (
+    unsafe extern "C" fn(*const CFType) -> i32,
+    unsafe extern "C" fn(*const CFType, u64) -> bool,
+);
+
+fn iterator_space_api() -> Option<IterSpaceApi> {
+    static API: OnceLock<Option<IterSpaceApi>> = OnceLock::new();
+    *API.get_or_init(|| unsafe {
+        Some((
+            super::symbol(c"SLSWindowIteratorGetSpaceCount")?,
+            super::symbol(c"SLSWindowIteratorIsInSpace")?,
+        ))
+    })
 }
 
 pub fn owner_of(id: u32) -> Option<i32> {
@@ -121,7 +144,7 @@ pub fn owner_of(id: u32) -> Option<i32> {
 }
 
 pub fn window_exists(id: u32) -> Option<bool> {
-    let count = unsafe { SLSWindowIteratorGetCount(&*query_ids([id])?) };
+    let count = unsafe { SLSWindowIteratorGetCount(&*query_ids([id], QUERY_BASIC)?) };
     (count >= 0).then_some(count > 0)
 }
 
@@ -247,6 +270,15 @@ impl Window<'_> {
             Some(space)
         } else if !spaces.active.iter().any(|&(_, desktop)| desktop) {
             None
+        } else if let Some((get_count, is_in_space)) = iterator_space_api()
+            && unsafe { get_count(iter) } > 0
+        {
+            let preferred = sticky.then(|| spaces.for_display(display.bounds)).flatten();
+            preferred.filter(|&space| unsafe { is_in_space(iter, space) }).or_else(|| {
+                spaces.active.iter().find_map(|&(space, desktop)| {
+                    (desktop && unsafe { is_in_space(iter, space) }).then_some(space)
+                })
+            })
         } else {
             let memberships = window_spaces(&cf_ids([id])).ok_or(())?;
             let mut active = memberships.iter().filter_map(|number| {
@@ -283,6 +315,30 @@ fn onscreen_windows() -> Option<Vec<u32>> {
     )
 }
 
+fn query_onscreen() -> Option<CFRetained<CFType>> {
+    let result = ONSCREEN_QUERY.with_borrow_mut(|cached| {
+        let query = match cached {
+            Some(query) => query,
+            slot => {
+                let keys = unsafe { [SLSWindowQueryKeyWorkspaceWindowListOptions] };
+                let opt = CFNumber::new_i32(2);
+                let values: [&CFType; 1] = [&*opt];
+                let query =
+                    unsafe { SLSWindowQueryCreate(&CFDictionary::from_slices(&keys, &values)) }?;
+                slot.insert(query)
+            }
+        };
+        unsafe { SLSWindowQueryRun(*G_CONNECTION, query, QUERY_WITH_SPACES) }
+    });
+    if let Some(result) = result
+        && let Some(iter) = unsafe { SLSWindowQueryResultCopyWindows(&*result) }
+    {
+        return Some(iter);
+    }
+    let ids = onscreen_windows()?;
+    query_ids(ids, QUERY_WITH_SPACES)
+}
+
 pub struct OnscreenScan {
     pub markers: Vec<MarkerCandidate>,
     pub targets: Option<Vec<Target>>,
@@ -295,14 +351,7 @@ pub fn scan_onscreen(
     changes: &Changes,
     collect_targets: bool,
 ) -> Option<OnscreenScan> {
-    let ids = onscreen_windows()?;
-    if ids.is_empty() {
-        return Some(OnscreenScan {
-            markers: Vec::new(),
-            targets: collect_targets.then(Vec::new),
-        });
-    }
-    let iter = query_ids(ids)?;
+    let iter = query_onscreen()?;
     let created = |id| changes.window_flags(id) & CREATED != 0;
     let has_desktop = collect_targets && spaces.active.iter().any(|&(_, desktop)| desktop);
     let filters = config.filters_apps();
@@ -312,6 +361,9 @@ pub fn scan_onscreen(
 
     visit_windows(&iter, |window| {
         let id = window.id;
+        if id == 0 || is_own_main(id) {
+            return Some(());
+        }
         let level = window.level();
         let tracked_marker = overview.tracks(id);
         let check_wm = tracked_marker || created(id) || matches!(level, 14 | 19);
@@ -388,7 +440,7 @@ pub fn visible_windows(
     let mut ids = ids.peekable();
     if ids.peek().is_some() && spaces.active.iter().any(|&(_, desktop)| desktop) {
         let filters = config.filters_apps();
-        visit_windows(&*query_ids(ids)?, |window| {
+        visit_windows(&*query_ids(ids, QUERY_WITH_SPACES)?, |window| {
             if let Some(visible_attr) = window.candidate_visible()
                 && unsafe { SLSWindowIteratorGetAlpha(window.iter) } > 0.
                 && let Some(geometry) = window.ordered_geometry(visible_attr).ok()?
@@ -443,7 +495,7 @@ pub fn refresh_targets_batch(
     if requests.is_empty() {
         return true;
     }
-    let Some(iter) = query_ids(requests.iter().map(|&(id, _)| id)) else {
+    let Some(iter) = query_ids(requests.iter().map(|&(id, _)| id), QUERY_BASIC) else {
         return false;
     };
     let mut seen = 0usize;
@@ -611,9 +663,39 @@ pub struct Focus {
 pub struct FocusObservation {
     pub focus: Focus,
     pub target: Option<Target>,
+    pub previous: Option<Option<Target>>,
 }
 
-pub fn focused(config: &crate::Config, visible_spaces: &Spaces) -> Option<FocusObservation> {
+fn run_focus_query(cid: i32, owner: i32, visible_spaces: &Spaces) -> Option<CFRetained<CFType>> {
+    let spaces = visible_spaces.cf_ids.as_deref()?;
+    let result = FOCUS_QUERY.with_borrow_mut(|cached| {
+        let query = match cached {
+            Some((id, active, query)) if *id == owner && *active == visible_spaces.active => query,
+            slot => {
+                let keys = unsafe {
+                    [
+                        SLSWindowQueryKeyOwner,
+                        SLSWindowQueryKeySpaces,
+                        SLSWindowQueryKeyWorkspaceWindowListOptions,
+                    ]
+                };
+                let (owner_num, opt_num) = (CFNumber::new_i32(owner), CFNumber::new_i32(2));
+                let values: [&CFType; 3] = [&*owner_num, spaces, &*opt_num];
+                let query =
+                    unsafe { SLSWindowQueryCreate(&CFDictionary::from_slices(&keys, &values)) }?;
+                &slot.insert((owner, visible_spaces.active.clone(), query)).2
+            }
+        };
+        unsafe { SLSWindowQueryRun(cid, query, QUERY_WITH_SPACES) }
+    })?;
+    unsafe { SLSWindowQueryResultCopyWindows(&*result) }
+}
+
+pub fn focused(
+    config: &crate::Config,
+    visible_spaces: &Spaces,
+    previous: Option<u32>,
+) -> Option<FocusObservation> {
     unsafe {
         let cid = *G_CONNECTION;
         let mut psn = [0; 2];
@@ -621,30 +703,20 @@ pub fn focused(config: &crate::Config, visible_spaces: &Spaces) -> Option<FocusO
         if SLPSGetKeyFocusProcess(&mut psn, &mut fallback) != 0 {
             return None;
         }
-        let Some(spaces) = visible_spaces.cf_ids.as_deref() else {
-            return Some(FocusObservation::default());
-        };
-        if psn == [0, 0] {
+        if visible_spaces.cf_ids.is_none() || psn == [0, 0] {
             return Some(FocusObservation::default());
         }
         let owner =
             read(|owner| SLSGetConnectionIDForPSN(cid, &psn, owner)).filter(|owner| *owner != 0)?;
-        let pid = connection_pid(owner);
+        let pid = cached_connection_pid(owner, psn);
         if is_daemon_owner_pid(owner, pid) {
             return Some(FocusObservation::default());
         }
         let ax = config.ax_focus.then(|| pid.and_then(ax_window)).flatten();
-        let keys = [
-            SLSWindowQueryKeyOwner,
-            SLSWindowQueryKeySpaces,
-            SLSWindowQueryKeyWorkspaceWindowListOptions,
-        ];
-        let values: [&CFType; 3] = [&*CFNumber::new_i32(owner), spaces, &*CFNumber::new_i32(2)];
-        let query = SLSWindowQueryCreate(&CFDictionary::from_slices(&keys, &values))?;
-        let result = SLSWindowQueryRun(cid, &query, 2)?;
-        let iter = SLSWindowQueryResultCopyWindows(&*result)?;
+        let iter = run_focus_query(cid, owner, visible_spaces)?;
         let mut siblings = Vec::new();
         let mut selection = None;
+        let mut previous_obs = None;
         let allowed = app_allowed_for(config, owner, pid);
         let single_desktop = match visible_spaces.active.as_slice() {
             [(space, true)] => Some(*space),
@@ -670,13 +742,24 @@ pub fn focused(config: &crate::Config, visible_spaces: &Spaces) -> Option<FocusO
                 && let Some(next) = select(&window, candidate, is_ax, single_desktop)
             {
                 selection = Some(next);
+            } else if previous == Some(window.id) {
+                let target = if allowed
+                    && let Some(visible_attr) = candidate
+                    && SLSWindowIteratorGetAlpha(window.iter) > 0.
+                    && let Some(geometry) = window.ordered_geometry(visible_attr).ok()?
+                {
+                    window.target(visible_spaces, owner, geometry, single_desktop).ok()?
+                } else {
+                    None
+                };
+                previous_obs = Some(target);
             }
             Some(())
         })?;
         if let Some(id) = ax.filter(|id| selection.as_ref().is_none_or(|(wid, _)| wid != id))
             && owner_of(id)? == owner
         {
-            visit_windows(&*query_ids([id])?, |window| {
+            visit_windows(&*query_ids([id], QUERY_WITH_SPACES)?, |window| {
                 if window.id == id {
                     let candidate = allowed.then(|| window.candidate_visible()).flatten();
                     selection = select(&window, candidate, true, None);
@@ -693,12 +776,15 @@ pub fn focused(config: &crate::Config, visible_spaces: &Spaces) -> Option<FocusO
         };
         siblings.sort_unstable();
         siblings.dedup();
-        let focus = Focus {
-            id,
-            owner: Some(owner),
-            siblings,
-        };
-        Some(FocusObservation { focus, target })
+        Some(FocusObservation {
+            focus: Focus {
+                id,
+                owner: Some(owner),
+                siblings,
+            },
+            target,
+            previous: previous_obs,
+        })
     }
 }
 

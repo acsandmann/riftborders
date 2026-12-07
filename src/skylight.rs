@@ -72,6 +72,7 @@ thread_local! {
     static LOCAL_OVERLAYS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static PROCESS_CACHE: RefCell<HashMap<(i32, i32), ProcessCacheEntry>> =
         RefCell::new(HashMap::new());
+    static PSN_PID_CACHE: RefCell<HashMap<(i32, [u32; 2]), i32>> = RefCell::new(HashMap::new());
 }
 
 #[derive(Clone, Copy, Default)]
@@ -88,7 +89,11 @@ pub fn invalidate_app_cache() {
     });
 }
 
-pub fn invalidate_process_cache() { PROCESS_CACHE.with_borrow_mut(HashMap::clear); }
+pub fn invalidate_process_cache() {
+    PROCESS_CACHE.with_borrow_mut(HashMap::clear);
+    PSN_PID_CACHE.with_borrow_mut(HashMap::clear);
+    windows::invalidate_query_cache();
+}
 
 pub(super) fn cached_is_wm(owner: i32, pid: i32) -> Option<bool> {
     if let Some(cached) =
@@ -144,6 +149,20 @@ pub(super) fn is_daemon_owner_pid(owner: i32, pid: Option<i32>) -> bool {
 
 pub(super) fn connection_pid(owner: i32) -> Option<i32> {
     read(|pid| unsafe { SLSConnectionGetPID(owner, pid) })
+}
+
+pub(super) fn cached_connection_pid(owner: i32, psn: [u32; 2]) -> Option<i32> {
+    if let Some(pid) = PSN_PID_CACHE.with_borrow(|cache| cache.get(&(owner, psn)).copied()) {
+        return Some(pid);
+    }
+    let pid = connection_pid(owner).filter(|&pid| pid > 0)?;
+    PSN_PID_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert((owner, psn), pid);
+    });
+    Some(pid)
 }
 
 fn process_name(pid: i32, bytes: &mut [u8]) -> Option<&[u8]> {

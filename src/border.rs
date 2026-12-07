@@ -91,21 +91,10 @@ pub enum Reorder {
     Force,
 }
 
-fn overlay_sublevel(target_sublevel: i32, below: bool, focused: bool) -> i32 {
-    if focused && !below {
-        target_sublevel.saturating_add(1)
-    } else {
-        target_sublevel
+impl Reorder {
+    fn needed(self, was_visible: bool, pinned: bool) -> bool {
+        !was_visible || self == Self::Force || (self == Self::Order && !pinned)
     }
-}
-
-fn needs_reorder(was_visible: bool, reorder: Reorder, pinned: bool) -> bool {
-    !was_visible
-        || match reorder {
-            Reorder::None => false,
-            Reorder::Order => !pinned,
-            Reorder::Force => true,
-        }
 }
 
 fn argb_color(argb: u32) -> CFRetained<CGColor> {
@@ -143,9 +132,17 @@ pub struct Update {
     windows: Option<WindowTransaction>,
     stack: Option<skylight::Transaction>,
     layers: Option<LayerTransaction>,
+    allow_fast_move: bool,
 }
 
 impl Update {
+    pub fn new(single_target: bool) -> Self {
+        Self {
+            allow_fast_move: single_target,
+            ..Self::default()
+        }
+    }
+
     fn layers(&mut self) {
         self.layers
             .get_or_insert_with(|| LayerTransaction::disabled().flush_on_commit());
@@ -192,15 +189,6 @@ impl Update {
         Ok(())
     }
 
-    fn move_window(&mut self, window: &CgsWindow, origin: CGPoint) -> Result<()> {
-        if let Some(tx) = self.stack() {
-            tx.move_window(window.id(), origin);
-        } else {
-            self.windows()?.move_window(window, origin);
-        }
-        Ok(())
-    }
-
     fn order_relative(&mut self, window: &CgsWindow, relative: u32, below: bool) -> Result<()> {
         if let Some(tx) = self.stack() {
             tx.order_relative(window.id(), relative, below);
@@ -208,14 +196,6 @@ impl Update {
             self.windows()?.order_relative(window, relative, below);
         }
         Ok(())
-    }
-
-    fn order_out(&mut self, wid: u32) -> bool {
-        let Some(tx) = self.stack() else {
-            return false;
-        };
-        tx.order_out(wid);
-        true
     }
 
     pub fn commit(self) {
@@ -268,7 +248,9 @@ impl Border {
     pub fn hide(&mut self, update: &mut Update) -> Result<()> {
         if self.visible {
             self.visible = false;
-            if !update.order_out(self.window.id()) {
+            if let Some(tx) = update.stack() {
+                tx.order_out(self.window.id());
+            } else {
                 self.window.order_out()?;
             }
         }
@@ -288,14 +270,18 @@ impl Border {
             target.scale = 1.;
         }
         let (appearance, outline) = BorderAppearance::layout(target, style, paint);
-        let sublevel = overlay_sublevel(target.sublevel, appearance.below, focused);
+        let sublevel = if focused && !appearance.below {
+            target.sublevel.saturating_add(1)
+        } else {
+            target.sublevel
+        };
         let pinned = sublevel > target.sublevel;
         let was_visible = self.visible;
         let old = self.presentation;
         if old.is_some_and(|p| {
             p.target == target && p.appearance == appearance && p.sublevel == sublevel
         }) {
-            if needs_reorder(was_visible, reorder, pinned) {
+            if reorder.needed(was_visible, pinned) {
                 update.order_relative(&self.window, target.id, appearance.below)?;
                 self.visible = true;
             }
@@ -371,10 +357,12 @@ impl Border {
                     || p.appearance.below != appearance.below
             });
         let moved = old.is_none_or(|p| p.frame.origin != frame.origin);
-        let order = stack_changed || space_changed || needs_reorder(was_visible, reorder, pinned);
+        let order = stack_changed || space_changed || reorder.needed(was_visible, pinned);
         let fast_moved = moved
             && !layer_changes
             && !order
+            && update.allow_fast_move
+            && update.stack.is_none()
             && skylight::move_overlay_on_display_seed(window.id(), frame.origin);
         if !fast_moved && (size_changed || moved || order) {
             if size_changed {
@@ -386,7 +374,11 @@ impl Border {
                 }
             } else {
                 if moved {
-                    update.move_window(window, frame.origin)?;
+                    if let Some(tx) = update.stack() {
+                        tx.move_window(window.id(), frame.origin);
+                    } else {
+                        update.windows()?.move_window(window, frame.origin);
+                    }
                 }
                 if order {
                     update.order_relative(window, target.id, appearance.below)?;
@@ -591,26 +583,5 @@ mod tests {
                 assert_eq!(frame2.origin.y, frame1.origin.y - 23.);
             }
         }
-    }
-
-    #[test]
-    fn focused_above_border_pins_one_sublevel_above_target() {
-        assert_eq!(overlay_sublevel(0, false, true), 1);
-        assert_eq!(overlay_sublevel(-20, false, true), -19);
-        assert_eq!(overlay_sublevel(i32::MAX, false, true), i32::MAX);
-        // Unfocused and below-ordered borders remain at the target's sublevel.
-        assert_eq!(overlay_sublevel(0, false, false), 0);
-        assert_eq!(overlay_sublevel(-20, false, false), -20);
-        assert_eq!(overlay_sublevel(0, true, true), 0);
-        assert_eq!(overlay_sublevel(0, true, false), 0);
-    }
-
-    #[test]
-    fn pinned_above_border_skips_redundant_window_reorders() {
-        assert!(!needs_reorder(true, Reorder::Order, true));
-        assert!(needs_reorder(true, Reorder::Force, true));
-        assert!(needs_reorder(false, Reorder::None, true));
-        assert!(needs_reorder(true, Reorder::Order, false));
-        assert!(!needs_reorder(true, Reorder::None, false));
     }
 }

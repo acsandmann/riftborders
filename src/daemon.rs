@@ -309,7 +309,12 @@ impl State {
 
         if drawable && spaces_ready {
             let select_focus = changes.any(FOCUS | RESCAN | ORDER);
-            let selection = select_focus.then(|| focused(&self.config, &self.spaces)).flatten();
+            let check_previous = (!full).then_some(self.focus.id).flatten().filter(|id| {
+                (inactive || self.overrides.contains_key(id)) && self.windows.contains_key(id)
+            });
+            let selection = select_focus
+                .then(|| focused(&self.config, &self.spaces, check_previous))
+                .flatten();
             if select_focus && selection.is_none() {
                 retry |= FOCUS;
             }
@@ -326,14 +331,22 @@ impl State {
                 if rescan {
                     self.inspect_ids.extend(self.overrides.keys().copied());
                 }
-                if let Some(id) = self.focus.id
-                    && selection.as_ref().is_some_and(|selected| selected.focus.id != Some(id))
-                    && (inactive || self.overrides.contains_key(&id))
-                    && self.windows.contains_key(&id)
-                    && !self.inspect_ids.contains(&id)
+                if let Some(id) = check_previous
+                    && let Some(selected) = selection.as_ref()
+                    && selected.focus.id != Some(id)
                 {
                     // A former focus target needs to pass the inactive visibility check.
-                    self.inspect_ids.push(id);
+                    if let Some(observed) = selected.previous {
+                        match observed {
+                            Some(target) => self.observe(target),
+                            None => {
+                                self.windows.remove(&id);
+                            }
+                        }
+                        self.inspect_ids.retain(|&wid| wid != id);
+                    } else if !self.inspect_ids.contains(&id) {
+                        self.inspect_ids.push(id);
+                    }
                 }
                 if !self.inspect_ids.is_empty() {
                     let focused_id = selection.as_ref().and_then(|selected| selected.focus.id);
@@ -418,10 +431,11 @@ impl State {
         let areas = (drawable && self.config.suppress_maximized)
             .then(work_areas)
             .unwrap_or_default();
-        let mut update = border::Update::default();
         let mut retry = 0;
         let focus_changed = previous != focus;
         let broad = !drawable || changes.any(ORDER | RESCAN | OVERVIEW | SUBSCRIPTIONS);
+        let single_target = !broad && !focus_changed && changes.windows.len() <= 1;
+        let mut update = border::Update::new(single_target);
         let focus_flags = |id| match Some(id) {
             _ if !focus_changed => 0,
             id if previous == id => GEOMETRY | ORDER,
