@@ -2,7 +2,7 @@
 
 [![release](https://img.shields.io/github/v/release/acsandmann/riftborders?style=flat-square&label=release&color=555)](https://github.com/acsandmann/riftborders/releases) [![platform](https://img.shields.io/badge/platform-macOS-555?style=flat-square)](https://github.com/acsandmann/homebrew-tap/blob/main/Formula/riftborders.rb) [![license](https://img.shields.io/badge/license-AGPL--3.0--only-555?style=flat-square)](LICENSE)
 
-window borders for macOS, written in rust. shared nine-slice textures, native window ordering, and live configuration.
+window borders for macOS
 
 ## installation
 
