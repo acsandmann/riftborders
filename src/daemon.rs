@@ -575,9 +575,8 @@ pub(super) fn run(source: ConfigSource, socket: PathBuf) -> Result<()> {
     );
     let runloop = CFRunLoop::current().ok_or("no run loop")?;
     let _event_port = EventPort::new(&runloop)?;
-    if !objc2_app_kit::NSApplication::load() {
-        return Err("AppKit initialization failed".into());
-    }
+    // Linking AppKit transitively loads WindowManagement for cross-process z-ordering;
+    // do not call NSApplication::load(), which initializes AppKit/WMBridge (~35 MiB RSS).
     let commands = CommandSocket::listen(socket)?;
     let mut state = State {
         config,

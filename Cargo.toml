@@ -1,18 +1,17 @@
 [package]
 name = "riftborders"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
 dispatch2 = "0.3.1"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSColor", "NSColorSpace", "NSScreen"] }
-cgs = { version = "0.5.6" }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSRunningApplication", "NSColor", "NSColorSpace", "NSScreen"] }
 objc2 = "0.6.2"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray"] }
-objc2-core-foundation = { version = "0.3.2", features = ["CFMachPort", "CFRunLoop", "CFNumber", "CFArray"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFMachPort", "CFRunLoop", "CFNumber", "CFArray", "CFDictionary"] }
 objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay", "CGDisplayConfiguration"] }
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAShapeLayer", "CAGradientLayer", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAShapeLayer", "CAGradientLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 libc = "0.2"
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 

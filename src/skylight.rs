@@ -3,16 +3,17 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-use cgs::compositor::G_CONNECTION;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
 };
 
+mod compositor;
 mod displays;
 mod events;
 mod sublevel;
 mod windows;
 
+pub use compositor::{CgsWindow, G_CONNECTION, LayerTransaction, WindowSurface};
 pub use displays::{
     MissionControl, invalidate_displays, invalidate_work_areas, maximized, work_areas,
 };
@@ -218,6 +219,25 @@ impl Transaction {
         unsafe { SLSTransactionSetWindowSubLevel(&*self.0, wid, sublevel) };
     }
 
+    pub fn set_frame(&self, wid: u32, frame: CGRect) -> crate::Result<()> {
+        let region = compositor::CFRegion::from_rect(&CGRect::new(CGPoint::ZERO, frame.size))?;
+        unsafe {
+            SLSTransactionSetWindowShape(
+                &*self.0,
+                wid,
+                frame.origin.x as f32,
+                frame.origin.y as f32,
+                region.as_ptr(),
+            );
+            SLSTransactionMoveWindowWithGroup(&*self.0, wid, frame.origin);
+        }
+        Ok(())
+    }
+
+    pub fn set_surface_bounds(&self, wid: u32, sid: u32, bounds: CGRect) {
+        unsafe { SLSTransactionSetSurfaceBounds(&*self.0, wid, sid, bounds) };
+    }
+
     pub fn move_window(&self, wid: u32, origin: CGPoint) {
         unsafe { SLSTransactionMoveWindowWithGroup(&*self.0, wid, origin) };
     }
@@ -294,6 +314,14 @@ unsafe extern "C" {
     pub fn SLSTransactionCreate(cid: i32) -> NullableRetained;
     pub fn SLSTransactionSetWindowLevel(tx: *const CFType, wid: u32, level: i32);
     pub fn SLSTransactionSetWindowSubLevel(tx: *const CFType, wid: u32, sublevel: i32);
+    pub fn SLSTransactionSetWindowShape(
+        tx: *const CFType,
+        wid: u32,
+        x_offset: f32,
+        y_offset: f32,
+        shape: *mut CFType,
+    );
+    pub fn SLSTransactionSetSurfaceBounds(tx: *const CFType, wid: u32, sid: u32, bounds: CGRect);
     pub fn SLSTransactionMoveWindowWithGroup(tx: *const CFType, wid: u32, point: CGPoint);
     pub fn SLSTransactionOrderWindow(tx: *const CFType, wid: u32, order: i32, relative: u32);
     pub fn SLSTransactionCommit(tx: *const CFType, options: u32);

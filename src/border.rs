@@ -1,6 +1,5 @@
 mod slices;
 
-use cgs::compositor::{CgsWindow, LayerTransaction, WindowSurface, WindowTransaction};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -13,7 +12,9 @@ use slices::{CORNER_EXTENT_PER_RADIUS, Stroke, TextureKey};
 
 use crate::Result;
 use crate::config::{Placement, RenderPaint, Style};
-use crate::skylight::{self, OverlayRegistration, STICKY, Target};
+use crate::skylight::{
+    self, CgsWindow, LayerTransaction, OverlayRegistration, STICKY, Target, WindowSurface,
+};
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
@@ -129,8 +130,7 @@ enum RingContents {
 
 #[derive(Default)]
 pub struct Update {
-    windows: Option<WindowTransaction>,
-    stack: Option<skylight::Transaction>,
+    tx: Option<skylight::Transaction>,
     layers: Option<LayerTransaction>,
     allow_fast_move: bool,
 }
@@ -148,18 +148,15 @@ impl Update {
             .get_or_insert_with(|| LayerTransaction::disabled().flush_on_commit());
     }
 
-    fn windows(&mut self) -> Result<&WindowTransaction> {
-        Ok(match &mut self.windows {
-            Some(windows) => windows,
-            slot => slot.insert(WindowTransaction::new()?),
-        })
+    fn stack(&mut self) -> Option<&skylight::Transaction> {
+        if self.tx.is_none() {
+            self.tx = skylight::Transaction::new();
+        }
+        self.tx.as_ref()
     }
 
-    fn stack(&mut self) -> Option<&skylight::Transaction> {
-        if self.stack.is_none() {
-            self.stack = skylight::Transaction::new();
-        }
-        self.stack.as_ref()
+    fn transaction(&mut self) -> Result<&skylight::Transaction> {
+        self.stack().ok_or_else(|| "SkyLight transaction unavailable".into())
     }
 
     fn set_layer(
@@ -190,21 +187,14 @@ impl Update {
     }
 
     fn order_relative(&mut self, window: &CgsWindow, relative: u32, below: bool) -> Result<()> {
-        if let Some(tx) = self.stack() {
-            tx.order_relative(window.id(), relative, below);
-        } else {
-            self.windows()?.order_relative(window, relative, below);
-        }
+        self.transaction()?.order_relative(window.id(), relative, below);
         Ok(())
     }
 
     pub fn commit(self) {
         drop(self.layers);
-        if let Some(stack) = self.stack {
-            stack.commit();
-        }
-        if let Some(windows) = self.windows {
-            windows.commit();
+        if let Some(tx) = self.tx {
+            tx.commit();
         }
     }
 }
@@ -362,23 +352,19 @@ impl Border {
             && !layer_changes
             && !order
             && update.allow_fast_move
-            && update.stack.is_none()
+            && update.tx.is_none()
             && skylight::move_overlay_on_display_seed(window.id(), frame.origin);
         if !fast_moved && (size_changed || moved || order) {
             if size_changed {
-                let tx = update.windows()?;
-                tx.set_rounded_frame(window, frame, 0.)?;
+                let tx = update.transaction()?;
+                tx.set_frame(window.id(), frame)?;
                 self.surface.set_bounds_in(tx, bounds);
                 if order {
-                    tx.order_relative(window, target.id, appearance.below);
+                    tx.order_relative(window.id(), target.id, appearance.below);
                 }
             } else {
                 if moved {
-                    if let Some(tx) = update.stack() {
-                        tx.move_window(window.id(), frame.origin);
-                    } else {
-                        update.windows()?.move_window(window, frame.origin);
-                    }
+                    update.transaction()?.move_window(window.id(), frame.origin);
                 }
                 if order {
                     update.order_relative(window, target.id, appearance.below)?;
