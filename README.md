@@ -24,7 +24,7 @@ cargo install --git https://github.com/acsandmann/riftborders --locked
 
 ## benchmarks
 
-compared with [jankyborders v1.9.0](https://github.com/FelixKratz/JankyBorders/tree/v1.9.0).
+compared with [jankyborders v1.9.0](https://github.com/FelixKratz/JankyBorders).
 
 <!-- benchmark-charts:start -->
 
