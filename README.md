@@ -34,8 +34,6 @@ compared with [jankyborders v1.9.0](https://github.com/FelixKratz/JankyBorders/t
 
 <!-- benchmark-charts:end -->
 
-with 30 windows, median daemon memory footprint was 10.56 MiB for riftborders and 326.99 MiB for jankyborders; with no windows, 6.95 MiB and 3.31 MiB, respectively.
-
 measured on the same mac in separate sessions. memory figures are medians of three runs; CPU workloads were measured once per daemon. WindowServer and other system processes are excluded.
 
 ## configuration
