@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{AnyThread, extern_class, extern_methods};
 use objc2_core_foundation::{
-    CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColorSpace, CGContext, CGError};
 use objc2_quartz_core::{CALayer, CATransaction};
@@ -79,7 +79,16 @@ impl CgsWindow {
         )?;
         let window = Self { id: wid, connection };
         window.set_resolution(1.0)?;
+        window.exclude_from_screenshot_selection();
         Ok(window)
+    }
+
+    // Mouse and focus tags don't prevent the screenshot picker from selecting
+    // an above-window border. Keep rendering if this private property is unavailable.
+    fn exclude_from_screenshot_selection(&self) {
+        let key = CFString::from_static_str("IgnoreForScreencaptureWindowSelection");
+        let _ =
+            unsafe { SLSSetWindowProperty(self.connection, self.id, &key, CFBoolean::new(true)) };
     }
 
     pub fn id(&self) -> u32 { self.id }
@@ -326,6 +335,7 @@ unsafe extern "C" {
     fn SLSSetWindowSubLevel(cid: i32, wid: u32, sub_level: c_int) -> CGError;
     fn SLSSetWindowOpacity(cid: i32, wid: u32, opaque: bool) -> CGError;
     fn SLSOrderWindow(cid: i32, wid: u32, order: c_int, relative_to: u32) -> CGError;
+    fn SLSSetWindowProperty(cid: i32, wid: u32, key: &CFString, value: &CFType) -> CGError;
     fn SLSSetWindowTags(cid: i32, wid: u32, tags: *mut u64, tag_count: c_int) -> CGError;
     fn SLSClearWindowTags(cid: i32, wid: u32, tags: *mut u64, tag_count: c_int) -> CGError;
     fn CGSNewRegionWithRect(rect: *const CGRect, region: *mut *mut CFType) -> CGError;
