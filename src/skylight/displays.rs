@@ -1,12 +1,12 @@
 use std::cell::RefCell;
 
-use objc2_core_foundation::{CFRetained, CFString, CGRect};
+use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CGRect};
 use objc2_core_graphics::*;
 
 use super::events::{CREATED, Changes, DESTROYED, REMOVED};
-use super::windows::{window_bounds, window_level, window_ordered};
 use super::{
-    CGSCopyBestManagedDisplayForRect, G_CONNECTION, cached_is_wm, connection_pid, owner_of,
+    CGSCopyBestManagedDisplayForRect, Dictionary, G_CONNECTION, OVERVIEW, RESCAN, cached_is_wm,
+    connection_pid, owner_of, process_name,
 };
 
 #[derive(Clone, Copy)]
@@ -106,14 +106,6 @@ pub fn maximized(frame: CGRect, areas: &[CGRect]) -> bool {
     })
 }
 
-#[derive(Clone, Copy)]
-pub struct MarkerCandidate {
-    pub id: u32,
-    pub level: i32,
-    pub ordered: bool,
-    pub bounds: CGRect,
-}
-
 #[derive(Default)]
 pub struct MissionControl {
     markers: Vec<u32>,
@@ -123,71 +115,58 @@ pub struct MissionControl {
 impl MissionControl {
     pub fn tracks(&self, id: u32) -> bool { self.markers.contains(&id) }
 
-    pub fn update(
+    pub fn update(&mut self, changes: &Changes) -> (bool, bool) {
+        let opening = changes.windows.iter().any(|event| {
+            event.flags & CREATED != 0 && is_window_manager_id(event.id) != Some(false)
+        });
+        let removed = changes
+            .windows
+            .iter()
+            .any(|event| event.flags & (DESTROYED | REMOVED) != 0 && self.tracks(event.id));
+        if !opening && !removed && !changes.any(OVERVIEW | RESCAN) {
+            return (false, false);
+        }
+
+        // A space notification can precede ordering, and other displays' markers
+        // may already be on screen without a corresponding creation event.
+        let Some(info) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)
+        else {
+            return (false, true);
+        };
+        // CGWindowListCopyWindowInfo returns an array of window dictionaries.
+        let info = unsafe { CFRetained::cast_unchecked::<CFArray<Dictionary>>(info) };
+        let markers = info.iter().filter_map(|window| marker(&window));
+        let retry_open = opening || (changes.any(OVERVIEW) && !changes.any(RESCAN) && !removed);
+        self.apply(markers, changes, retry_open)
+    }
+
+    fn apply(
         &mut self,
-        snapshot: Option<&[MarkerCandidate]>,
+        markers: impl Iterator<Item = (u32, i32, CGRect)>,
         changes: &Changes,
+        retry_open: bool,
     ) -> (bool, bool) {
-        let created = |id| changes.window_flags(id) & CREATED != 0;
-        self.markers.retain(|&id| changes.window_flags(id) & (DESTROYED | REMOVED) == 0);
-        let mut pending = false;
-
-        if let Some(candidates) = snapshot {
-            let mut next = Vec::with_capacity(candidates.len());
-            for candidate in candidates {
-                if !next.contains(&candidate.id) {
-                    next.push(candidate.id);
-                }
-            }
-            for &id in &self.markers {
-                if created(id) && !next.contains(&id) {
-                    next.push(id);
-                }
-            }
-            for event in &changes.windows {
-                if event.flags & CREATED != 0
-                    && !next.contains(&event.id)
-                    && is_window_manager_id(event.id)
-                {
-                    next.push(event.id);
-                }
-            }
-            self.markers = next;
-        } else {
-            for event in &changes.windows {
-                if event.flags & CREATED != 0
-                    && !self.markers.contains(&event.id)
-                    && is_window_manager_id(event.id)
-                {
-                    self.markers.push(event.id);
-                }
-            }
-        }
-
+        self.markers.clear();
         let mut covered = Vec::new();
-        for &id in &self.markers {
-            let result = if let Some(cand) = snapshot.and_then(|s| s.iter().find(|c| c.id == id)) {
-                Ok(marker_display_from(cand.level, cand.ordered, cand.bounds))
-            } else {
-                marker_display(id)
-            };
-            match result {
-                Ok(Some(display)) => push_display(&mut covered, display),
-                Ok(None) => pending |= created(id),
-                Err(()) => pending = true,
+        for (id, level, bounds) in markers {
+            // A removal may arrive before the on-screen list catches up.
+            let flags = changes.window_flags(id);
+            if flags & (REMOVED | DESTROYED) != 0 && flags & CREATED == 0 {
+                continue;
+            }
+            if let Some(display) = marker_display_from(level, bounds) {
+                self.markers.push(id);
+                if !covered.contains(&display) {
+                    covered.push(display);
+                }
             }
         }
-        // Preserve existing coverage through incomplete marker handoffs.
-        if pending {
-            for &display in &self.covered {
-                push_display(&mut covered, display);
-            }
-        }
+        // Use the daemon's bounded retries while the displays settle independently.
+        let pending = (retry_open || (changes.any(RESCAN) && !covered.is_empty()))
+            && with_displays(|displays| covered.len() < displays.len());
         let changed = covered.len() != self.covered.len()
             || covered.iter().any(|display| !self.covered.contains(display));
-        if changed {
-            self.covered = covered;
-        }
+        self.covered = covered;
         (changed, pending)
     }
 
@@ -197,44 +176,39 @@ impl MissionControl {
     }
 }
 
-fn push_display(covered: &mut Vec<CGRect>, display: CGRect) {
-    if !covered.contains(&display) {
-        covered.push(display);
-    }
-}
-
-fn marker_display_from(level: i32, ordered: bool, bounds: CGRect) -> Option<CGRect> {
-    if !ordered || !matches!(level, 14 | 19) {
+fn marker(window: &Dictionary) -> Option<(u32, i32, CGRect)> {
+    let number = |key| window.get(key)?.downcast::<CFNumber>().ok()?.as_i64();
+    let level = i32::try_from(number(unsafe { kCGWindowLayer })?).ok()?;
+    if !matches!(level, 14 | 19) {
         return None;
     }
+    let pid = i32::try_from(number(unsafe { kCGWindowOwnerPID })?).ok()?;
+    if process_name(pid, &mut [0; 64])? != b"WindowManager" {
+        return None;
+    }
+    let id = u32::try_from(number(unsafe { kCGWindowNumber })?).ok()?;
+    let dict = window.get(unsafe { kCGWindowBounds })?.downcast::<CFDictionary>().ok()?;
+    let mut bounds = CGRect::ZERO;
+    unsafe { CGRectMakeWithDictionaryRepresentation(Some(&dict), &mut bounds) }
+        .then_some((id, level, bounds))
+}
+
+fn marker_display_from(level: i32, bounds: CGRect) -> Option<CGRect> {
     with_displays(|displays| {
         displays.iter().map(|display| display.bounds).find(|r| match level {
             19 => *r == bounds,
-            _ => {
+            14 => {
                 bounds.origin == r.origin
                     && bounds.size.width == r.size.width
                     && bounds.size.height > 0.
                     && bounds.size.height < r.size.height / 2.
             }
+            _ => false,
         })
     })
 }
 
-fn marker_display(id: u32) -> Result<Option<CGRect>, ()> {
-    let level = window_level(id)?;
-    if !window_ordered(id)? || !matches!(level, 14 | 19) {
-        return Ok(None);
-    }
-    let bounds = window_bounds(id).ok_or(())?;
-    Ok(marker_display_from(level, true, bounds))
-}
-
-fn is_window_manager_id(id: u32) -> bool {
-    let Some(owner) = owner_of(id) else {
-        return false;
-    };
-    let Some(pid) = connection_pid(owner) else {
-        return false;
-    };
-    cached_is_wm(owner, pid) == Some(true)
+fn is_window_manager_id(id: u32) -> Option<bool> {
+    let owner = owner_of(id)?;
+    cached_is_wm(owner, connection_pid(owner)?)
 }

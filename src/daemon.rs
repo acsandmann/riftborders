@@ -91,7 +91,7 @@ impl State {
         if changes.desktop != 0
             || changes.windows.iter().any(|event| event.flags & !(GEOMETRY | RESIZED) != 0)
         {
-            retry = self.refresh_desktop(changes, drawable, deferred);
+            retry = self.refresh_desktop(changes, drawable);
             if changes.any(INVALIDATE) || !self.config.enabled {
                 self.borders.clear();
             }
@@ -203,7 +203,7 @@ impl State {
         Ok(())
     }
 
-    fn refresh_desktop(&mut self, changes: &mut Changes, drawable: bool, deferred: bool) -> u32 {
+    fn refresh_desktop(&mut self, changes: &mut Changes, drawable: bool) -> u32 {
         let mut retry = 0;
         if changes.any(APPEARANCE) {
             invalidate_appearance();
@@ -280,25 +280,8 @@ impl State {
         }
 
         let spaces_ready = retry & RESCAN == 0;
-        let overview_scan = rescan || (deferred && changes.any(OVERVIEW));
-        let collect_targets = drawable && spaces_ready && full;
-        let scan = overview_scan
-            .then(|| {
-                scan_onscreen(
-                    &self.config,
-                    &self.spaces,
-                    &self.overview,
-                    changes,
-                    collect_targets,
-                )
-            })
-            .flatten();
-        if overview_scan && scan.is_none() {
-            retry |= if rescan { RESCAN } else { OVERVIEW };
-        }
         if changes.any(OVERVIEW | RESCAN | MEMBERSHIP) {
-            let markers = scan.as_ref().map(|scan| scan.markers.as_slice());
-            let (changed, pending) = self.overview.update(markers, changes);
+            let (changed, pending) = self.overview.update(changes);
             if changed {
                 changes.desktop |= ORDER | FOCUS;
             }
@@ -319,7 +302,7 @@ impl State {
                 retry |= FOCUS;
             }
             if full {
-                if let Some(targets) = scan.and_then(|scan| scan.targets) {
+                if let Some(targets) = scan_onscreen(&self.config, &self.spaces) {
                     for target in targets {
                         self.observe(target);
                     }

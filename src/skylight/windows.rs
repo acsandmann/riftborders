@@ -1,8 +1,6 @@
 use objc2_core_graphics::*;
 
-use super::displays::{
-    DisplayMetrics, MarkerCandidate, MissionControl, display_for, with_displays,
-};
+use super::displays::{DisplayMetrics, display_for, with_displays};
 use super::sublevel::window_sublevel;
 use super::*;
 
@@ -339,96 +337,11 @@ fn query_onscreen() -> Option<CFRetained<CFType>> {
     query_ids(ids, QUERY_WITH_SPACES)
 }
 
-pub struct OnscreenScan {
-    pub markers: Vec<MarkerCandidate>,
-    pub targets: Option<Vec<Target>>,
-}
-
-pub fn scan_onscreen(
-    config: &crate::Config,
-    spaces: &Spaces,
-    overview: &MissionControl,
-    changes: &Changes,
-    collect_targets: bool,
-) -> Option<OnscreenScan> {
-    let iter = query_onscreen()?;
-    let created = |id| changes.window_flags(id) & CREATED != 0;
-    let has_desktop = collect_targets && spaces.active.iter().any(|&(_, desktop)| desktop);
-    let filters = config.filters_apps();
-    let mut markers = Vec::new();
-    let mut targets = Vec::new();
-    let mut targets_ok = collect_targets;
-
-    visit_windows(&iter, |window| {
-        let id = window.id;
-        if id == 0 || is_own_main(id) {
-            return Some(());
-        }
-        let level = window.level();
-        let tracked_marker = overview.tracks(id);
-        let check_wm = tracked_marker || created(id) || matches!(level, 14 | 19);
-        let mut cached_owner = None;
-        let mut cached_pid = None;
-        if check_wm {
-            let is_marker = if tracked_marker {
-                true
-            } else if let Some(owner) = iterator_owner(window.iter, id) {
-                cached_owner = Some(owner);
-                if let Some(pid) = iterator_pid(window.iter, owner) {
-                    cached_pid = Some(pid);
-                    cached_is_wm(owner, pid) == Some(true)
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if is_marker {
-                let attrs = unsafe { SLSWindowIteratorGetAttributes(window.iter) };
-                let ordered = attrs & VISIBLE_ATTRIBUTE != 0
-                    || (matches!(level, 14 | 19) && window_ordered(id).unwrap_or(false));
-                markers.push(MarkerCandidate {
-                    id,
-                    level,
-                    ordered,
-                    bounds: unsafe { SLSWindowIteratorGetBounds(window.iter) },
-                });
-            }
-        }
-        if has_desktop
-            && targets_ok
-            && let Some(visible_attr) = window.candidate_visible()
-            && unsafe { SLSWindowIteratorGetAlpha(window.iter) } > 0.
-        {
-            match window.ordered_geometry(visible_attr) {
-                Ok(Some(geometry)) => {
-                    let Some(owner) = cached_owner.or_else(|| iterator_owner(window.iter, id))
-                    else {
-                        targets_ok = false;
-                        return Some(());
-                    };
-                    let pid = cached_pid.or_else(|| iterator_pid(window.iter, owner));
-                    if !is_daemon_owner_pid(owner, pid)
-                        && (!filters || app_allowed_for(config, owner, pid))
-                    {
-                        match window.target(spaces, owner, geometry, None) {
-                            Ok(Some(target)) => targets.push(target),
-                            Ok(None) => {}
-                            Err(()) => targets_ok = false,
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(()) => targets_ok = false,
-            }
-        }
-        Some(())
-    })?;
-
-    Some(OnscreenScan {
-        markers,
-        targets: targets_ok.then_some(targets),
-    })
+pub fn scan_onscreen(config: &crate::Config, spaces: &Spaces) -> Option<Vec<Target>> {
+    if !spaces.active.iter().any(|&(_, desktop)| desktop) {
+        return Some(Vec::new());
+    }
+    collect_visible(config, spaces, &*query_onscreen()?)
 }
 
 pub fn visible_windows(
@@ -436,27 +349,32 @@ pub fn visible_windows(
     spaces: &Spaces,
     ids: impl Iterator<Item = u32>,
 ) -> Option<Vec<Target>> {
-    let mut targets = Vec::new();
     let mut ids = ids.peekable();
-    if ids.peek().is_some() && spaces.active.iter().any(|&(_, desktop)| desktop) {
-        let filters = config.filters_apps();
-        visit_windows(&*query_ids(ids, QUERY_WITH_SPACES)?, |window| {
-            if let Some(visible_attr) = window.candidate_visible()
-                && unsafe { SLSWindowIteratorGetAlpha(window.iter) } > 0.
-                && let Some(geometry) = window.ordered_geometry(visible_attr).ok()?
-            {
-                let owner = iterator_owner(window.iter, window.id)?;
-                let pid = iterator_pid(window.iter, owner);
-                if !is_daemon_owner_pid(owner, pid)
-                    && (!filters || app_allowed_for(config, owner, pid))
-                    && let Some(target) = window.target(spaces, owner, geometry, None).ok()?
-                {
-                    targets.push(target);
-                }
-            }
-            Some(())
-        })?;
+    if ids.peek().is_none() || !spaces.active.iter().any(|&(_, desktop)| desktop) {
+        return Some(Vec::new());
     }
+    collect_visible(config, spaces, &*query_ids(ids, QUERY_WITH_SPACES)?)
+}
+
+fn collect_visible(config: &crate::Config, spaces: &Spaces, iter: &CFType) -> Option<Vec<Target>> {
+    let mut targets = Vec::new();
+    let filters = config.filters_apps();
+    visit_windows(iter, |window| {
+        if let Some(visible_attr) = window.candidate_visible()
+            && unsafe { SLSWindowIteratorGetAlpha(window.iter) } > 0.
+            && let Some(geometry) = window.ordered_geometry(visible_attr).ok()?
+        {
+            let owner = iterator_owner(window.iter, window.id)?;
+            let pid = iterator_pid(window.iter, owner);
+            if !is_daemon_owner_pid(owner, pid)
+                && (!filters || app_allowed_for(config, owner, pid))
+                && let Some(target) = window.target(spaces, owner, geometry, None).ok()?
+            {
+                targets.push(target);
+            }
+        }
+        Some(())
+    })?;
     Some(targets)
 }
 
