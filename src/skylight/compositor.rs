@@ -47,6 +47,20 @@ impl CFRegion {
     pub(super) fn as_ptr(&self) -> *mut CFType { CFRetained::as_ptr(&self.0).as_ptr() }
 }
 
+// Always balance the connection-wide pause, including on a failed resize.
+pub struct SuspendedUpdates(());
+
+impl SuspendedUpdates {
+    pub fn begin() -> Result<Self> {
+        cg_ok(unsafe { SLSDisableUpdate(*G_CONNECTION) }, "SLSDisableUpdate")?;
+        Ok(Self(()))
+    }
+}
+
+impl Drop for SuspendedUpdates {
+    fn drop(&mut self) { unsafe { SLSReenableUpdate(*G_CONNECTION) }; }
+}
+
 pub struct CgsWindow {
     id: u32,
     connection: i32,
@@ -152,6 +166,16 @@ impl CgsWindow {
             unsafe { SLSOrderWindow(self.connection, self.id, 0, 0) },
             "SLSOrderWindow",
         )
+    }
+
+    pub fn reshape_offscreen(&self, bounds: CGRect) -> Result<()> {
+        let region = CFRegion::from_rect(&bounds)?;
+        cg_ok(
+            unsafe { SLSSetWindowShape(self.connection, self.id, -9999., -9999., region.as_ptr()) },
+            "SLSSetWindowShape",
+        )?;
+        // A reshape can replace the buffered window underneath the transparent CA surface.
+        self.clear_backing(bounds.size)
     }
 
     pub fn clear_backing(&self, size: CGSize) -> Result<()> {
@@ -264,6 +288,17 @@ impl WindowSurface {
         Ok(surface)
     }
 
+    pub fn resize_direct(&self, bounds: CGRect) -> Result<()> {
+        cg_ok(
+            unsafe {
+                SLSSetSurfaceBounds(self.connection, self.window_id, self.surface_id, bounds)
+            },
+            "SLSSetSurfaceBounds",
+        )?;
+        unsafe { SLSFlushSurface(self.connection, self.window_id, self.surface_id, 0) };
+        Ok(())
+    }
+
     pub fn set_bounds_in(&self, transaction: &super::Transaction, bounds: CGRect) {
         transaction.set_surface_bounds(self.window_id, self.surface_id, bounds);
     }
@@ -314,6 +349,10 @@ impl Drop for LayerTransaction {
 
 #[link(name = "SkyLight", kind = "framework")]
 unsafe extern "C" {
+    fn SLSDisableUpdate(cid: i32) -> CGError;
+    fn SLSReenableUpdate(cid: i32) -> CGError;
+    fn SLSSetWindowShape(cid: i32, wid: u32, x: f32, y: f32, shape: *mut CFType) -> CGError;
+    fn SLSFlushSurface(cid: i32, wid: u32, sid: u32, options: c_int) -> CGError;
     fn SLSMainConnectionID() -> i32;
     fn SLSNewWindowWithOpaqueShapeAndContext(
         cid: i32,

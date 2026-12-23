@@ -13,7 +13,7 @@ mod events;
 mod sublevel;
 mod windows;
 
-pub use compositor::{CgsWindow, G_CONNECTION, LayerTransaction, WindowSurface};
+pub use compositor::{CgsWindow, G_CONNECTION, LayerTransaction, SuspendedUpdates, WindowSurface};
 pub use displays::{
     MissionControl, invalidate_displays, invalidate_work_areas, maximized, work_areas,
 };

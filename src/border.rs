@@ -133,6 +133,7 @@ pub struct Update {
     tx: Option<skylight::Transaction>,
     layers: Option<LayerTransaction>,
     allow_fast_move: bool,
+    suspended: Option<skylight::SuspendedUpdates>,
 }
 
 impl Update {
@@ -157,6 +158,26 @@ impl Update {
 
     fn transaction(&mut self) -> Result<&skylight::Transaction> {
         self.stack().ok_or_else(|| "SkyLight transaction unavailable".into())
+    }
+
+    // Before Tahoe, reshape and clear the buffered window before exposing the CA surface.
+    // Keep updates suspended through both commits, once per batch of resized windows.
+    #[cold]
+    fn resize_legacy(
+        &mut self,
+        window: &CgsWindow,
+        surface: &WindowSurface,
+        frame: CGRect,
+    ) -> Result<&skylight::Transaction> {
+        if self.suspended.is_none() {
+            self.suspended = Some(skylight::SuspendedUpdates::begin()?);
+        }
+        let tx = self.transaction()?;
+        let bounds = CGRect::new(CGPoint::ZERO, frame.size);
+        window.reshape_offscreen(bounds)?;
+        surface.resize_direct(bounds)?;
+        tx.move_window(window.id(), frame.origin);
+        Ok(tx)
     }
 
     fn set_layer(
@@ -196,6 +217,7 @@ impl Update {
         if let Some(tx) = self.tx {
             tx.commit();
         }
+        drop(self.suspended);
     }
 }
 
@@ -356,9 +378,14 @@ impl Border {
             && skylight::move_overlay_on_display_seed(window.id(), frame.origin);
         if !fast_moved && (size_changed || moved || order) {
             if size_changed {
-                let tx = update.transaction()?;
-                tx.set_frame(window.id(), frame)?;
-                self.surface.set_bounds_in(tx, bounds);
+                let tx = if objc2::available!(macos = 26.0) {
+                    let tx = update.transaction()?;
+                    tx.set_frame(window.id(), frame)?;
+                    self.surface.set_bounds_in(tx, bounds);
+                    tx
+                } else {
+                    update.resize_legacy(window, &self.surface, frame)?
+                };
                 if order {
                     tx.order_relative(window.id(), target.id, appearance.below);
                 }
@@ -478,6 +505,41 @@ impl Border {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a logged-in WindowServer session"]
+    fn legacy_resize_commits_offscreen_windows_at_requested_bounds() {
+        objc2::rc::autoreleasepool(|_| {
+            let mut update = Update::new(false);
+            let borders = [
+                Border::new(&mut update).unwrap(),
+                Border::new(&mut update).unwrap(),
+            ];
+            update.commit();
+            for width in [320., 800., 400.] {
+                let mut update = Update::new(false);
+                update.layers();
+                for (i, border) in borders.iter().enumerate() {
+                    let frame = rect(-5000., -5000. + 500. * i as f64, width, 300.);
+                    border.root.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
+                    update.resize_legacy(&border.window, &border.surface, frame).unwrap();
+                }
+                update.commit();
+                for (i, border) in borders.iter().enumerate() {
+                    let mut actual = CGRect::default();
+                    let status = unsafe {
+                        skylight::SLSGetWindowBounds(
+                            *skylight::G_CONNECTION,
+                            border.window.id(),
+                            &mut actual,
+                        )
+                    };
+                    assert_eq!(status, 0);
+                    assert_eq!(actual, rect(-5000., -5000. + 500. * i as f64, width, 300.));
+                }
+            }
+        });
+    }
 
     #[test]
     fn inside_border_follows_native_continuous_corner() {
