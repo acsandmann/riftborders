@@ -34,6 +34,8 @@ pub const REPLACED: u32 = 1 << 15;
 pub const REMOVED: u32 = 1 << 16;
 pub const COMMAND: u32 = 1 << 17;
 pub const STOP: u32 = 1 << 18;
+pub const ACTIVATED: u32 = 1 << 19;
+pub const CHECK_SIBLINGS: u32 = 1 << 20;
 
 static MOTION: AtomicU64 = AtomicU64::new(0);
 const TRACK_INACTIVE: u64 = 1 << 32;
@@ -70,7 +72,7 @@ impl Changes {
         }
     }
 
-    fn push(&mut self, change: WindowChange) {
+    pub(crate) fn push(&mut self, change: WindowChange) {
         let WindowChange { id, flags } = change;
         let index = match self.index(id) {
             Ok(index) => {
@@ -289,8 +291,30 @@ fn subscription(notice: &'static Notice, register: bool) -> i32 {
     }
 }
 
+// SkyLight can delay its focus notification until the pointer leaves the Dock.
+// Carbon delivers front-app switches through our existing main run loop.
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(
+        target: *mut c_void,
+        handler: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+        count: u32,
+        types: *const [u32; 2],
+        data: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn RemoveEventHandler(handler: *mut c_void) -> i32;
+}
+
+extern "C" fn front_switched(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
+    request(FOCUS | ACTIVATED);
+    -9874 // eventNotHandledErr: let other handlers observe the switch.
+}
+
 #[derive(Default)]
 pub struct Notifications {
+    activation: *mut c_void,
     registered: u32,
     display: bool,
     system: Option<CFRetained<CFNotificationCenter>>,
@@ -300,6 +324,22 @@ pub struct Notifications {
 impl Notifications {
     pub fn new() -> crate::Result<Self> {
         let mut guard = Self::default();
+        // EventTypeSpec { kEventClassApplication, kEventAppFrontSwitched }
+        let switched = [u32::from_be_bytes(*b"appl"), 7];
+        let status = unsafe {
+            InstallEventHandler(
+                GetApplicationEventTarget(),
+                front_switched,
+                1,
+                &switched,
+                std::ptr::null_mut(),
+                &mut guard.activation,
+            )
+        };
+        if status != 0 {
+            guard.activation = std::ptr::null_mut();
+            eprintln!("riftborders: front-app observer unavailable ({status})");
+        }
         let mut sleep = 0;
         for (index, event) in NOTICES.iter().enumerate() {
             let bit = 1 << index;
@@ -406,6 +446,9 @@ impl Notifications {
 impl Drop for Notifications {
     fn drop(&mut self) {
         unsafe {
+            if !self.activation.is_null() {
+                RemoveEventHandler(self.activation);
+            }
             if let Some(center) = &self.system {
                 center.remove_every_observer(std::ptr::from_ref(&LOCKED).cast());
             }

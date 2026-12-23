@@ -110,6 +110,12 @@ impl State {
         }
         if has_live && drawable && changes.any(FOCUS | RESCAN | ORDER) {
             next_flags |= FOCUS;
+            if changes.any(ACTIVATED)
+                && (self.config.style.draws(self.config.style.paint(false))
+                    || !self.overrides.is_empty())
+            {
+                next_flags |= CHECK_SIBLINGS;
+            }
             let settle = if self.focus.id == previous && changes.any(FOCUS) {
                 Duration::from_millis(16)
             } else {
@@ -329,6 +335,24 @@ impl State {
                         self.inspect_ids.retain(|&wid| wid != id);
                     } else if !self.inspect_ids.contains(&id) {
                         self.inspect_ids.push(id);
+                    }
+                }
+                // On Dock restore, hidden siblings may have lost their subscriptions.
+                // Use the settled focus query to recover just those window IDs.
+                if changes.any(CHECK_SIBLINGS)
+                    && !rescan
+                    && let Some(selected) = &selection
+                {
+                    for &id in &selected.focus.siblings {
+                        if Some(id) != selected.focus.id
+                            && !self.windows.contains_key(&id)
+                            && (inactive || self.overrides.contains_key(&id))
+                            && !self.inspect_ids.contains(&id)
+                            && changes.window_flags(id) & DESTROYED == 0
+                        {
+                            self.inspect_ids.push(id);
+                            changes.push(WindowChange { id, flags: MEMBERSHIP });
+                        }
                     }
                 }
                 if !self.inspect_ids.is_empty() {

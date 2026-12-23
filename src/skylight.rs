@@ -18,10 +18,10 @@ pub use displays::{
     MissionControl, invalidate_displays, invalidate_work_areas, maximized, work_areas,
 };
 pub use events::{
-    APPEARANCE, COMMAND, CREATED, Changes, DEFERRED, DESTROYED, DISPLAYS_CHANGED, EventPort, FOCUS,
-    GEOMETRY, INVALIDATE, LOST_LIFECYCLE, MEMBERSHIP, Notifications, ORDER, OVERVIEW, REMOVED,
-    REPLACED, RESCAN, RESIZED, STOP, SUBSCRIPTIONS, TRACE, WindowChange, appearance, desktop_awake,
-    invalidate_appearance, request,
+    ACTIVATED, APPEARANCE, CHECK_SIBLINGS, COMMAND, CREATED, Changes, DEFERRED, DESTROYED,
+    DISPLAYS_CHANGED, EventPort, FOCUS, GEOMETRY, INVALIDATE, LOST_LIFECYCLE, MEMBERSHIP,
+    Notifications, ORDER, OVERVIEW, REMOVED, REPLACED, RESCAN, RESIZED, STOP, SUBSCRIPTIONS, TRACE,
+    WindowChange, appearance, desktop_awake, invalidate_appearance, request,
 };
 pub use windows::{
     DOCUMENT, Focus, IGNORE_CYCLE, STICKY, Spaces, ax_trusted, corner_radius_available, focused,
