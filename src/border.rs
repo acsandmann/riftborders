@@ -222,6 +222,11 @@ impl Update {
 }
 
 impl Border {
+    pub fn covered_by_fullscreen(&self, spaces: &skylight::Spaces) -> bool {
+        self.presentation
+            .is_some_and(|p| !p.target.sticky && spaces.covered_by_fullscreen(p.target.space))
+    }
+
     pub fn new(update: &mut Update) -> Result<Self> {
         update.layers();
         let frame = rect(0., 0., 1., 1.);

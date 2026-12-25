@@ -38,6 +38,7 @@ pub fn move_to_space(id: u32, space: u64) -> crate::Result<()> {
 pub struct Spaces {
     active: Vec<(u64, bool)>,
     displays: Vec<(CGRect, u64)>,
+    covered: Vec<(CGRect, u64)>,
     cf_ids: Option<CFRetained<WindowIds>>,
 }
 
@@ -46,6 +47,22 @@ impl Spaces {
 
     fn for_display(&self, bounds: CGRect) -> Option<u64> {
         self.displays.iter().find(|(frame, _)| *frame == bounds).map(|(_, id)| *id)
+    }
+
+    pub fn remember_desktops(&mut self, previous: &Self) {
+        if self.active.iter().any(|&(_, desktop)| !desktop) {
+            for &(bounds, id) in previous.displays.iter().chain(&previous.covered) {
+                if self.for_display(bounds).is_none() && !self.desktop(id) {
+                    self.covered.push((bounds, id));
+                }
+            }
+        }
+    }
+
+    pub fn has_covered_desktop(&self) -> bool { !self.covered.is_empty() }
+
+    pub fn covered_by_fullscreen(&self, space: u64) -> bool {
+        self.covered.iter().any(|&(_, id)| id == space)
     }
 
     fn finish(mut self) -> Option<Self> {
@@ -715,4 +732,23 @@ fn document_and_modal_tags() {
         assert!(!eligible(tags, 2));
     }
     assert!(!eligible(1, 0));
+}
+
+#[test]
+fn fullscreen_retains_only_the_displaced_desktop() {
+    let previous = Spaces {
+        displays: vec![(CGRect::ZERO, 1)],
+        ..Default::default()
+    };
+    let transition = |previous, active| {
+        let mut next = Spaces { active, ..Default::default() };
+        next.remember_desktops(previous);
+        next
+    };
+    let full = transition(&previous, vec![(3, false)]);
+    let switched = transition(&full, vec![(4, false)]);
+    assert!(switched.covered_by_fullscreen(1));
+    assert_eq!(switched.for_display(CGRect::ZERO), None);
+    assert!(!transition(&switched, vec![(2, true)]).has_covered_desktop());
+    assert!(!transition(&full, vec![(3, false), (1, true)]).has_covered_desktop());
 }

@@ -230,7 +230,8 @@ impl State {
         let rescan = changes.any(RESCAN);
         if rescan {
             invalidate_work_areas();
-            if let Some(spaces) = visible_spaces() {
+            if let Some(mut spaces) = visible_spaces() {
+                spaces.remember_desktops(&self.spaces);
                 self.spaces = spaces;
             } else {
                 retry |= RESCAN;
@@ -387,13 +388,23 @@ impl State {
         let enabled = self.config.enabled;
         let inactive = enabled && (inactive || !self.overrides.is_empty());
         if changes.any(RESCAN | FOCUS | MEMBERSHIP | SUBSCRIPTIONS) || previous != self.focus.id {
+            // Keep close notifications for offscreen targets without scanning
+            // borders on ordinary desktop focus changes.
+            let covered = self.spaces.has_covered_desktop().then(|| {
+                self.borders.iter().filter_map(|(&id, border)| {
+                    (border.covered_by_fullscreen(&self.spaces)
+                        && changes.window_flags(id) & DESTROYED == 0)
+                        .then_some(id)
+                })
+            });
             let ids = self
                 .focus
                 .id
                 .into_iter()
                 .chain(self.windows.keys().copied())
                 .chain(self.focus.siblings.iter().copied())
-                .chain(self.overrides.keys().copied());
+                .chain(self.overrides.keys().copied())
+                .chain(covered.into_iter().flatten());
             if !self.notifications.track(
                 self.focus.id.filter(|_| enabled),
                 inactive,
@@ -416,7 +427,14 @@ impl State {
             };
             let mut spares: Vec<_> = self
                 .borders
-                .extract_if(|&id, _| !needed(id))
+                // WindowServer brings ordered, non-sticky overlays back with their
+                // desktop before the Space change notification reaches us.
+                .extract_if(|&id, border| {
+                    !needed(id)
+                        && (changes.any(LOST_LIFECYCLE)
+                            || changes.window_flags(id) & DESTROYED != 0
+                            || !border.covered_by_fullscreen(&self.spaces))
+                })
                 .map(|(_, border)| border)
                 .collect();
             if !spares.is_empty() {
