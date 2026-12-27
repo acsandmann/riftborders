@@ -1,0 +1,16 @@
+Package {
+    name: "riftborders"
+    version: "0.5.0;"
+    entry: "riftborders.main"
+    src: "src"
+    toolchain: "0.0.24"
+    deps: [Dep { name: "toml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link {
+            frameworks: ["AppKit", "Carbon", "CoreFoundation", "CoreGraphics", "QuartzCore"]
+            libs: ["SkyLight"]
+            lib_dirs: ["lib"]
+        }
+    }
+}

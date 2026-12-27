@@ -1,0 +1,39 @@
+namespace riftborders
+
+priv fn fed(text: str) -> Config fails { Bad } {
+    let c = Config {}
+    c.apply(pairs_of_toml(text)?)?
+    c
+}
+
+test "file settings parse and survive a round trip" {
+    let c = fed("color = '#ff000080'\nwidth = 4\ncorner_radius = 'auto'\nexclude_apps = ['a.b', 'c, d']")?
+    assert c.style.active == Paint { a: 0x80ff0000 }
+    assert c.style.width == 4.0
+    assert c.exclude_apps.len() == 2 && c.exclude_apps[1] == "c, d"
+    let again = fed(c.text())?
+    assert again.text() == c.text()
+}
+
+test "gradient stops are order-independent" {
+    let want = Paint { kind: .Gradient, a: 0xff112233, b: 0xff445566, falling: true }
+    assert Paint.parse("gradient(top_left=#112233,bottom_right=#445566)")? == want
+    assert Paint.parse("gradient(bottom_right=#445566, top_left=#112233)")? == want
+}
+
+test "invalid settings are refused and leave the config alone" {
+    for text in ["width = -1", "width = nan", "corner_radius = inf", "color = '#oops'", "unknown = 1", "color = '#+12345'",
+        "color = 'gradient(top_left=#112233,top_right=#445566)'", "width = 9\nplacement = 'sideways'"] {
+        let c = Config {}
+        let refused = try { c.apply(pairs_of_toml(text)?)?; false } catch { Bad { .. } => true }
+        if !refused { assert text == "refused" }
+        assert c.style.width == 3.0
+    }
+}
+
+test "arguments accept JankyBorders spellings" {
+    let c = Config {}
+    c.apply(pairs_of_args(["style=uniform", "hidpi=on", "active_color=0xffff00ff", "blacklist=a, b"])?)?
+    assert c.style.radius == .Some(9.0) && c.style.active.a == 0xffff00ff
+    assert c.blacklist.len() == 2 && c.blacklist[1] == "b"
+}

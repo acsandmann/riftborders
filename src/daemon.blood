@@ -1,0 +1,572 @@
+/// Tracks windows and keeps a border on each one that should have it.
+///
+/// Geometry events take a short path that reads one window's bounds. Anything else runs a single
+/// front-to-back pass over the on-screen windows, which finds the focus, the targets and Mission Control.
+namespace riftborders
+
+pub const PORT: str = "git.acsandmann.riftborders"
+
+/// The startup options, kept for `reload`.
+pub struct Source { pub path: str, pub explicit: bool, pub options: Vec<str>, pub legacy: bool }
+
+/// `live` is false for a window that a full-screen Space hides, whose overlay must stay.
+@derive(Copy)
+struct Window { t: Target, seen: u64, live: bool = true, border: Option<Border> = .None }
+
+struct Override { id: u32, owner: i32, patch: Vec<(str, str)>, style: Style }
+
+/// SkyLight iterator functions that some macOS versions lack, or 0.
+@derive(Copy)
+struct Optional { radii: u64, spaces: u64, in_space: u64, owner: u64 }
+
+struct State {
+    config: Config
+    source: Source
+    inbox: Inbox
+    /// The on-screen windows, and those of the focused app on the active Spaces.
+    all: u64
+    near: u64 = 0
+    near_owner: i32 = 0
+    optional: Optional
+    sublevels: Sublevels
+    up: Update
+    desktop: Desktop = Desktop {}
+    windows: Vec<Window> = []
+    spares: Vec<Border> = []
+    overrides: Vec<Override> = []
+    /// Windows of the focused app, any of which may take focus next.
+    siblings: Vec<u32> = []
+    tracked: Vec<u32> = []
+    /// Mission Control's own windows, and the displays they cover.
+    markers: Vec<u32> = []
+    overview: Vec<Rect> = []
+    /// Filter verdicts by connection.
+    admitted: Map<i32, bool> = Map.new()
+    appearance: Option<Appearance> = .None
+    focus: u32 = 0
+    psn: u64 = 0
+    psn_owner: i32 = 0
+    pass: u64 = 0
+    /// When to repeat work for state that lags its notification, or 0.
+    due: f64 = 0.0
+    due_bits: u32 = 0
+    attempt: u64 = 0
+    /// When a resize counts as over, or 0.
+    settled: f64 = 0.0
+    stopping: bool = false
+}
+
+const DEFERRED: u32 = 65536
+const BACKOFF: [f64; 4] = [0.016, 0.032, 0.064, 0.120]
+const EXCLUDED: u64 = 1 << 7 | 1 << 18 | 1 << 39 | 1 << 60 // Attached, uncycled, hidden, or miniaturized.
+const FLOATING_MODAL: u64 = 1 << 1 | 1 << 31
+const IGNORES_SHARING: u64 = 1 << 58
+
+/// Whether a window's tags and attributes make it one people would call a window.
+fn eligible(tags: u64, attributes: u64) -> bool {
+    tags & EXCLUDED == 0 && (tags & DOCUMENT != 0 || tags & FLOATING_MODAL == FLOATING_MODAL) && (attributes & 2 != 0 || tags & IGNORES_SHARING != 0)
+}
+
+pub fn Source.read(s: Source) -> Config needs { C, std.sys.Fs } fails { Bad } {
+    let c = if s.legacy { Config.janky(C.ax_trusted()) } else { Config {} }
+    let text = try { std.sys.Fs.read_text(s.path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound && !s.explicit => ""
+        std.sys.IoError { kind, .. } => fail Bad { msg: "${s.path}: ${kind.message()}" }
+        std.Malformed { .. } => fail Bad { msg: "${s.path}: not UTF-8" }
+    }
+    c.apply(pairs_of_toml(text)?)?
+    c.apply(pairs_of_args(s.options)?)?
+    c
+}
+
+fn owner_of(id: u32) -> i32 needs { C } {
+    let owner: i32 = 0
+    if C.owner_of(C.connection(), id, mut owner) == 0 { owner } else { 0 }
+}
+
+fn pid_of(owner: i32) -> i32 needs { C } {
+    let pid: i32 = 0
+    if owner != 0 && C.pid_of(owner, mut pid) == 0 { pid } else { 0 }
+}
+
+fn is_window_manager(owner: i32) -> bool needs { C } {
+    let pid = pid_of(owner)
+    pid > 0 && process_name(pid) == "WindowManager"
+}
+
+fn State.style(s: State, id: u32, owner: i32) -> Style {
+    for o in s.overrides { if o.id == id && o.owner == owner { return o.style } }
+    s.config.style
+}
+
+fn State.paint(mut s: State, st: Style, focused: bool) -> Paint needs { Native } {
+    let p = if focused { st.active } else { st.inactive }
+    if !(p.kind is .Accent | .Appearance) { return p }
+    let a = s.appearance ?? Appearance.read()
+    s.appearance = .Some(a)
+    p.resolve(a)
+}
+
+fn State.draws(mut s: State, st: Style, focused: bool) -> bool needs { Native } {
+    s.paint(st, focused).visible() || (st.below && st.background >> 24 != 0)
+}
+
+fn State.index(s: State, id: u32) -> Option<u64> {
+    for k in 0..s.windows.len() { if s.windows[k].t.id == id { return .Some(k) } }
+    .None
+}
+
+fn State.knows(s: State, id: u32) -> bool {
+    s.index(id) is .Some(_) || s.siblings.contains(id) || s.markers.contains(id) || s.overrides.view_of().any { o => o.id == id }
+}
+
+fn State.owns(s: State, wid: u32) -> bool { s.windows.view_of().any { w => if w.border is .Some(b) { b.wid == wid } else { false } } }
+
+/// The connection with key focus, or `.None` when SkyLight does not answer.
+fn State.key_owner(mut s: State) -> Option<i32> needs { C } {
+    let psn: u64 = 0
+    let fallback: u8 = 0
+    if C.key_process(mut psn, mut fallback) != 0 { return .None }
+    if psn == 0 { return .Some(0) }
+    if psn != s.psn || s.psn_owner == 0 {
+        let owner: i32 = 0
+        let p = psn
+        if C.owner_of_psn(C.connection(), mut p, mut owner) != 0 || owner == 0 { return .None }
+        s.psn = psn
+        s.psn_owner = owner
+    }
+    .Some(if s.psn_owner == C.connection() { 0 } else { s.psn_owner })
+}
+
+fn State.admits(mut s: State, owner: i32) -> bool needs { C } {
+    if !s.config.filters() { return true }
+    if s.admitted.lookup(owner) is .Some(known) { return known }
+    let pid = pid_of(owner)
+    if pid == 0 { return s.config.whitelist.is_empty() }
+    let (yes, lasting) = s.config.admits(pid)
+    if lasting { s.admitted.insert(owner, yes) }
+    yes
+}
+
+/// The visible desktop holding the iterator's window, or 0. A sticky window prefers its display's.
+fn State.space_of(s: State, it: u64, id: u32, sticky: bool, here: Display) -> u64 needs { C } {
+    let inside = s.optional.in_space != 0 && s.optional.spaces != 0 && C.iter_int(s.optional.spaces, it) > 0
+    let spaces: Vec<u64> = []
+    if !inside {
+        let wids = cf_array([cf_number(id.to_i64())])
+        let found = C.window_spaces(C.connection(), 7, wids)
+        C.release(wids)
+        if found == 0 { return 0 }
+        for k in 0..C.array_len(found) { spaces.push(cf_int(C.array_at(found, k)).to_u64()) }
+        C.release(found)
+    }
+    let first: u64 = 0
+    for space in s.desktop.active {
+        let member = if inside { C.iter_in(s.optional.in_space, it, space) } else { spaces.contains(space) }
+        if member && sticky && space == here.space { return space }
+        if member && first == 0 { first = space }
+    }
+    first
+}
+
+/// The iterator window's corner radius, if macOS reports one that all corners share.
+fn State.radius_of(s: State, it: u64, index: i64) -> Option<f64> needs { C } {
+    if s.optional.radii == 0 { return .None }
+    let list = C.iter_ref(s.optional.radii, it, index)
+    if list == 0 { return .None }
+    defer C.release(list)
+    let n = C.array_len(list)
+    if n == 0 { return .None }
+    let first = cf_float(C.array_at(list, 0))
+    for k in 1..n { if !near(first * 100.0, cf_float(C.array_at(list, k)) * 100.0) { return .None } }
+    if first >= 0.0 && first <= 500.0 { .Some(first) } else { .None }
+}
+
+/// Finds the focus and the windows that need a border. Returns the flags to retry.
+///
+/// Only a wide pass looks at every window. Otherwise the focused app and the changed windows suffice.
+fn State.scan(mut s: State, events: Vec<Event>, bits: u32) -> u32 needs { Native } {
+    let retry: u32 = 0
+    if bits & RESCAN != 0 {
+        s.near_owner = 0
+        if !s.desktop.load_spaces() { return RESCAN }
+    }
+    let key = s.key_owner()
+    if key is .None { retry |= FOCUS }
+    let owner = key ?? s.psn_owner
+    let opening = bits & (OVERVIEW | RESCAN) == OVERVIEW || events.view_of().any({ e => e.flags & CREATED != 0 && is_window_manager(owner_of(e.id)) })
+    let wide = opening || bits & (RESCAN | OVERVIEW) != 0 || events.view_of().any({ e => s.markers.contains(e.id) })
+    let focus = if s.config.ax_focus && owner != 0 { ax_focus(pid_of(owner)) } else { 0 }
+    let covered: Vec<Rect> = []
+    s.siblings.clear()
+    if wide {
+        s.markers.clear()
+        if !s.visit(C.query_run(C.connection(), s.all, 6), events, bits, owner, mut focus, mut covered) { return RESCAN }
+    } else {
+        if owner != 0 && !s.visit(C.query_run(C.connection(), s.near_query(owner), 6), events, bits, owner, mut focus, mut covered) { return RESCAN }
+        let rest: Vec<u64> = []
+        for e in events { if !s.siblings.contains(e.id) && e.flags & (DESTROYED | REMOVED) == 0 { rest.push(cf_number(e.id.to_i64())) } }
+        if focus != 0 && !s.siblings.contains(focus) { rest.push(cf_number(focus.to_i64())) }
+        if !rest.is_empty() {
+            let wids = cf_array(rest)
+            defer C.release(wids)
+            if !s.visit(C.query_ids(C.connection(), wids, 6), events, bits, owner, mut focus, mut covered) { return RESCAN }
+        }
+    }
+    if key is .Some(_) { s.focus = focus }
+    if wide {
+        if covered != s.overview { s.up.reorder = true }
+        // Displays enter Mission Control one at a time.
+        if (opening || (bits & RESCAN != 0 && !covered.is_empty())) && covered.len() < s.desktop.displays.len() { retry |= OVERVIEW }
+        s.overview = move covered
+    }
+    s.prune(events, wide, owner)
+    retry
+}
+
+fn State.near_query(mut s: State, owner: i32) -> u64 needs { Native } {
+    if owner == s.near_owner { return s.near }
+    if s.near != 0 { C.release(s.near) }
+    let spaces: Vec<u64> = []
+    for id in s.desktop.active { spaces.push(cf_number(id.to_i64())) }
+    let filter = cf_dict([C.query_owner().read(), C.query_spaces().read(), C.query_options().read()], [cf_number(owner.to_i64()), cf_array(spaces), cf_number(2)])
+    s.near = C.query_new(filter)
+    s.near_owner = owner
+    C.release(filter)
+    s.near
+}
+
+/// Records the windows of one query `result`, front to back, and releases it. Fails if macOS did not answer.
+fn State.visit(mut s: State, result: u64, events: Vec<Event>, bits: u32, owner: i32, mut focus: u32, mut covered: Vec<Rect>) -> bool needs { Native } {
+    if result == 0 { return false }
+    defer C.release(result)
+    let it = C.query_windows(result)
+    if it == 0 { return false }
+    defer C.release(it)
+    let cid = C.connection()
+    for k in 0..C.iter_count(it) {
+        if !C.iter_next(it) { return false }
+        let id = C.iter_id(it)
+        let flags = flags_of(events, id)
+        // A removal can arrive before the window list catches up.
+        if flags & (DESTROYED | REMOVED) != 0 && flags & CREATED == 0 { continue }
+        let level = C.iter_level(it)
+        if level == 14 || level == 19 {
+            if s.desktop.overview(level, C.iter_bounds(it)) is .Some(r) && is_window_manager(owner_of(id)) {
+                s.markers.push(id)
+                if !covered.contains(r) { covered.push(r) }
+            }
+        }
+        let tags = C.iter_tags(it)
+        let attributes = C.iter_attributes(it)
+        if !eligible(tags, attributes) || C.iter_parent(it) != 0 { continue }
+        let named = if s.optional.owner != 0 { C.iter_int(s.optional.owner, it) } else { 0 }
+        let mine = if named != 0 { named } else { owner_of(id) }
+        if mine == 0 || mine == cid { continue }
+        if mine == owner { s.siblings.push(id) }
+        let frame = C.iter_bounds(it)
+        if !(frame.w > 1.0 && frame.h > 1.0) { continue }
+        let .Some(here) = s.desktop.at(frame) else { continue }
+        let ordered: u8 = 1
+        if attributes & 2 == 0 && (C.ordered_in(cid, id, mut ordered) != 0 || ordered == 0) { continue }
+        if focus == 0 && mine == owner { focus = id }
+        if id != focus && C.iter_alpha(it) <= 0.0 { continue }
+        let st = s.style(id, mine)
+        if !s.draws(st, id == focus) || !s.admits(mine) { continue }
+        let sticky = tags & STICKY != 0
+        let space = s.space_of(it, id, sticky, here)
+        if space == 0 { continue }
+        let at = s.index(id)
+        // Sublevels cost a round trip, so keep one until something reports a change.
+        let sublevel = if at is .Some(j) && s.windows[j].t.owner == mine && bits & RESCAN == 0 && flags & ORDER == 0 { s.windows[j].t.sublevel } else { s.sublevels.of(id) }
+        let radius: Option<f64> = if st.radius is .None { s.radius_of(it, k.to_i64()) } else { .None }
+        let t = Target { id, owner: mine, sticky, space, frame, scale: here.scale, radius, level, sublevel }
+        if at is .Some(j) {
+            s.windows[j].t = t
+            s.windows[j].seen = s.pass
+            s.windows[j].live = true
+        } else {
+            s.windows.push(Window { t, seen: s.pass })
+        }
+    }
+    true
+}
+
+fn flags_of(events: [Event], id: u32) -> u32 {
+    for e in events { if e.id == id { return e.flags } }
+    0
+}
+
+/// Drops windows the pass looked for but did not see, keeping their borders for reuse.
+fn State.prune(mut s: State, events: Vec<Event>, wide: bool, owner: i32) needs { Native } {
+    let kept: Vec<Window> = []
+    for w in s.windows {
+        let lost = w
+        if w.seen != s.pass && (wide || w.t.owner == owner || flags_of(events, w.t.id) != 0 || !s.draws(s.style(w.t.id, w.t.owner), w.t.id == s.focus)) {
+            lost.live = false
+            let hidden = if w.border is .Some(b) { !b.target.sticky && s.desktop.is_covered(b.target.space) } else { false }
+            if !hidden || flags_of(events, w.t.id) & DESTROYED != 0 {
+                if w.border is .Some(b) { s.spares.push(b) }
+                continue
+            }
+        }
+        kept.push(lost)
+    }
+    s.windows = move kept
+}
+
+fn State.drop_borders(mut s: State) needs { C } {
+    for w in mut s.windows {
+        if w.border is .Some(b) { b.destroy() }
+        w.border = .None
+    }
+}
+
+/// Subscribes to the windows whose changes matter; false if SkyLight refused.
+fn State.track(mut s: State, inactive: bool) -> bool needs { Native } {
+    s.inbox.follow(s.focus, inactive || !s.overrides.is_empty())
+    let ids = s.siblings.clone()
+    for w in s.windows { ids.push(w.t.id) }
+    for o in s.overrides { ids.push(o.id) }
+    if s.focus != 0 { ids.push(s.focus) }
+    ids.sort()
+    ids.dedup()
+    if ids == s.tracked { return true }
+    if C.notify_windows(C.connection(), ids, ids.len().to_i32()) != 0 { return false }
+    s.tracked = move ids
+    true
+}
+
+/// Rereads the frame and order that `flags` say changed, without a pass.
+fn State.refresh(mut s: State, k: u64, flags: u32) -> bool needs { C } {
+    let t = s.windows[k].t
+    if flags & GEOMETRY != 0 {
+        if C.bounds_of(C.connection(), t.id, mut t.frame) != 0 { return false }
+        let .Some(here) = s.desktop.at(t.frame) else { return false }
+        t.scale = here.scale
+        if t.sticky && here.space != 0 { t.space = here.space }
+    }
+    if flags & ORDER != 0 {
+        if C.level_of(C.connection(), t.id, mut t.level) != 0 { return false }
+        t.sublevel = s.sublevels.of(t.id)
+    }
+    s.windows[k].t = t
+    true
+}
+
+fn State.draw(mut s: State, k: u64, reorder: Reorder, awake: bool) needs { Native } fails { Fault } {
+    let w = s.windows[k]
+    let hidden = !awake || s.overview.view_of().any({ r => s.desktop.at(w.t.frame) is .Some(d) && d.bounds == r })
+        || (s.config.suppress_maximized && s.desktop.maximized(w.t.frame))
+    if hidden && w.border is .None { return }
+    let b = w.border ?? s.spares.pop() ?? Border.new(mut s.up)?
+    s.windows[k].border = .Some(b)
+    if hidden {
+        b.hide(mut s.up)?
+    } else {
+        let st = s.style(w.t.id, w.t.owner)
+        let focused = w.t.id == s.focus
+        let paint = s.paint(st, focused)
+        b.show(mut s.up, w.t, st, paint, focused, reorder)?
+    }
+    s.windows[k].border = .Some(b)
+}
+
+fn State.update(mut s: State, bits: u32, events: Vec<Event>, now: f64) needs { Native, std.sys.Stdio } {
+    let live = bits & ~DEFERRED != 0 || !events.is_empty()
+    if live && bits & DEFERRED == 0 { s.attempt = 0 }
+    let awake = s.inbox.awake()
+    if bits & DISPLAYS != 0 { s.desktop.load_displays() }
+    if bits & APPEARANCE != 0 { s.appearance = .None }
+    if bits & REBUILD != 0 {
+        s.drop_borders()
+        s.admitted.clear()
+        s.psn = 0
+    }
+    if bits & RESCAN != 0 { s.overrides.retain { o => owner_of(o.id) == o.owner } }
+    let full = bits != 0
+    let changed: Vec<Event> = []
+    for e in events {
+        if s.owns(e.id) { continue }
+        if e.flags & DESTROYED != 0 { s.overrides.retain { o => o.id != e.id } }
+        if e.flags & CREATED == 0 && !s.knows(e.id) { continue }
+        changed.push(e)
+        if e.flags & (MEMBERSHIP | CREATED | REMOVED | DESTROYED) != 0 || (e.flags & ORDER != 0 && e.id != s.focus) { full = true }
+        if e.flags & RESIZED != 0 {
+            // A pass rereads the corner radius: once as a resize begins and once when it settles.
+            if s.settled == 0.0 { full = true }
+            s.settled = now + 0.1
+        }
+    }
+    if !full && changed.is_empty() { return }
+    let previous = s.focus
+    let retry: u32 = 0
+    s.pass += 1
+    s.up.reorder = bits & ORDER != 0
+    s.up.single = !full && changed.len() == 1
+    s.up.exact = s.settled == 0.0
+    let inactive = s.draws(s.config.style, false)
+    if !s.config.enabled {
+        s.siblings.clear()
+        s.focus = 0
+        s.drop_borders()
+        s.windows.clear()
+    } else if full && awake {
+        retry = s.scan(changed, bits)
+    }
+    let tracking = !full || s.track(inactive)
+    if !tracking { retry |= RESCAN }
+    for k in 0..s.windows.len() {
+        let w = s.windows[k]
+        let flags = flags_of(changed, w.t.id)
+        if !w.live || (!full && flags == 0) { continue }
+        if w.seen != s.pass && awake && !s.refresh(k, flags) {
+            retry |= RESCAN
+            continue
+        }
+        let turned = previous != s.focus && (w.t.id == previous || w.t.id == s.focus)
+        let reorder: Reorder = if s.up.reorder || flags & CREATED != 0 { .Force } else if turned || flags & (ORDER | MEMBERSHIP) != 0 { .Unpinned } else { .Keep }
+        try { s.draw(k, reorder, awake && tracking)? } catch {
+            Fault { call, code } => {
+                std.sys.Stdio.eprintln("riftborders: $call failed ($code)")
+                if s.windows[k].border is .Some(b) { b.destroy() }
+                s.windows[k].border = .None
+                retry |= RESCAN
+            }
+        }
+    }
+    s.up.commit()
+    while s.spares.try_pop() is .Some(b) { b.destroy() }
+    if !awake || !s.config.enabled { return }
+    if retry != 0 && s.attempt < 4 {
+        s.defer_until(now + BACKOFF[s.attempt], retry)
+        s.attempt += 1
+    }
+    // Key focus and window order can lag their notifications.
+    if live && full && s.settled == 0.0 { s.defer_until(now + if s.focus == previous && bits & FOCUS != 0 { 0.016 } else { 0.040 }, DEFERRED) }
+}
+
+fn State.defer_until(mut s: State, at: f64, bits: u32) {
+    s.due = if s.due == 0.0 { at } else { s.due.min(at) }
+    s.due_bits |= bits | DEFERRED
+}
+
+/// Answers one message: a command name, or NUL-separated settings.
+fn State.answer(mut s: State, args: Vec<str>) -> str needs { Native, std.sys.Fs } fails { Bad } {
+    match args[0] {
+        "status" | "doctor" => return "running (pid ${C.getpid()}, focused WID ${s.focus}, notifications ${hex(s.inbox.caps().to_u32())})"
+        "config" => return s.config.text()
+        "stop" => s.stopping = true
+        "enable" => s.config.enabled = true
+        "disable" => s.config.enabled = false
+        "reload" => {
+            s.config = s.source.read()?
+            s.restyle()?
+        }
+        _ => {
+            let pairs = pairs_of_args(args)?
+            let target: u32 = 0
+            let patch: Vec<(str, str)> = []
+            for p in pairs {
+                if p.0 == "apply-to" || p.0 == "reset" {
+                    target = std.num.parse_u32(p.1) ?? 0
+                    if target == 0 { fail Bad { msg: "${p.0} needs a window ID" } }
+                }
+                if p.0 == "reset" { s.overrides.retain { o => o.id != target } } else if p.0 != "apply-to" { patch.push((p.0.clone(), p.1.clone())) }
+            }
+            if target == 0 {
+                s.config.apply(patch)?
+                s.restyle()?
+            } else if !patch.is_empty() {
+                s.override_window(target, move patch)?
+            } else if !args.view_of().any({ a => a.starts_with("reset=") }) {
+                fail Bad { msg: "apply-to requires a style option" }
+            }
+        }
+    }
+    ""
+}
+
+fn State.override_window(mut s: State, id: u32, move patch: Vec<(str, str)>) needs { C } fails { Bad } {
+    let owner = owner_of(id)
+    if owner == 0 || owner == C.connection() { fail Bad { msg: "window is unavailable" } }
+    let all: Vec<(str, str)> = []
+    for o in s.overrides { if o.id == id && o.owner == owner { all = o.patch.clone() } }
+    for p in move patch { all.push(p) }
+    let style = s.config.style.patched(all)?
+    s.overrides.retain { o => o.id != id }
+    s.overrides.push(Override { id, owner, patch: move all, style })
+}
+
+fn Style.patched(st: Style, patch: Vec<(str, str)>) -> Style fails { Bad } {
+    let out = st
+    for p in patch { if !out.set(p.0, p.1)? { fail Bad { msg: "unknown style setting ${p.0}" } } }
+    out
+}
+
+/// Reapplies the per-window settings after the global ones change.
+fn State.restyle(mut s: State) needs {} fails { Bad } {
+    s.admitted.clear()
+    for o in mut s.overrides { o.style = s.config.style.patched(o.patch)? }
+}
+
+pub fn run(move source: Source, inbox: Inbox) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Bad, Fault } {
+    let config = source.read()?
+    let major = os_major()
+    let s = State {
+        config, source, inbox
+        all: C.query_new(cf_dict([C.query_options().read()], [cf_number(2)]))
+        optional: Optional {
+            radii: C.symbol(-2, c"SLSWindowIteratorGetResolvedCornerRadii")
+            spaces: C.symbol(-2, c"SLSWindowIteratorGetSpaceCount")
+            in_space: C.symbol(-2, c"SLSWindowIteratorIsInSpace")
+            owner: C.symbol(-2, c"SLSWindowIteratorGetOwner")
+        }
+        sublevels: Sublevels.open(major)
+        up: Update { tahoe: major >= 26, seed: C.symbol(-2, c"SLSDisplayChangedSeed"), mover: C.symbol(-2, c"SLSMoveWindowOnMatchingDisplayChangedSeed") }
+    }
+    inbox.subscribe()?
+    let events: Vec<Event> = []
+    let bits = DESKTOP | DISPLAYS
+    // Whether to expect only more motion, and when the run loop last ran.
+    let moving = false
+    let rested = 0.0
+    while !s.stopping {
+        let pool = C.pool_push()
+        while inbox.mail() is .Some(text) {
+            // The first field names the port that wants the answer.
+            let args = text.split("\0")
+            let reply_to = args.remove(0) ?? ""
+            if args.is_empty() { continue }
+            let reply = try { "+${s.answer(args)?}" } catch { Bad { msg } => "-$msg" }
+            let _ = send(reply_to, reply)
+            bits |= DESKTOP
+        }
+        let now = C.now()
+        if s.due != 0.0 && now + 0.002 >= s.due {
+            bits |= s.due_bits
+            s.due = 0.0
+            s.due_bits = 0
+        }
+        if s.settled != 0.0 && now >= s.settled {
+            bits |= DEFERRED
+            s.settled = 0.0
+        }
+        if bits != 0 || !events.is_empty() {
+            s.update(bits, events, now)
+            moving = s.up.single
+        }
+        C.pool_pop(pool)
+        if inbox.idle() && !s.stopping {
+            let wake = if s.due == 0.0 { s.settled } else if s.settled == 0.0 { s.due } else { s.due.min(s.settled) }
+            // Core Foundation makes no timer for a wait this long.
+            let wait = if wake == 0.0 { 1.0e10 } else { (wake - C.now()).max(0.0) }
+            moving = moving && now < rested + 0.25 && inbox.poll(wait.min(0.1))
+            if !moving {
+                let _ = C.loop_run(C.loop_mode().read(), wait, true)
+                rested = C.now()
+            }
+        }
+        bits = inbox.take(mut events)
+    }
+}

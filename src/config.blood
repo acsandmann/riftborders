@@ -1,0 +1,226 @@
+/// Settings from the TOML file and `key=value` arguments. Both become text pairs, so there is one parser.
+namespace riftborders
+
+pub struct Bad { pub msg: str }
+
+@derive(Copy, Eq)
+pub enum Kind { Solid, Glow, Gradient, Accent, Appearance }
+
+/// `a` is the solid, glow, left or light color and `b` the right or dark one, as 0xAARRGGBB.
+@derive(Copy, Eq)
+pub struct Paint { pub kind: Kind = .Solid, pub a: u32 = 0, pub b: u32 = 0, pub falling: bool = false }
+
+pub fn Paint.visible(p: Paint) -> bool { (p.a | if p.kind is .Gradient { p.b } else { 0 }) >> 24 != 0 }
+
+@derive(Copy, Eq)
+pub enum Placement { Outside, Center, Inside }
+
+@derive(Copy)
+pub struct Style {
+    pub active: Paint = Paint { a: 0xff39a7ff }
+    pub inactive: Paint = Paint {}
+    pub background: u32 = 0
+    pub width: f64 = 3.0
+    pub radius: Option<f64> = .None
+    pub placement: Placement = .Center
+    pub below: bool = false
+    pub hidpi: bool = true
+}
+
+pub struct Config {
+    pub style: Style = Style {}
+    pub enabled: bool = true
+    pub suppress_maximized: bool = false
+    pub ax_focus: bool = false
+    pub exclude_apps: Vec<str> = []
+    pub blacklist: Vec<str> = []
+    pub whitelist: Vec<str> = []
+}
+
+pub fn Config.filters(c: Config) -> bool { c.exclude_apps.len() + c.blacklist.len() + c.whitelist.len() != 0 }
+
+/// JankyBorders defaults, for `--janky` or when run as `borders`.
+pub fn Config.janky(trusted: bool) -> Config {
+    let style = Style { active: Paint { a: 0xffe1e3e4 }, width: 4.0, hidpi: false, below: true, placement: .Outside }
+    Config { style, ax_focus: trusted }
+}
+
+pub fn argb(v: str) -> u32 fails { Bad } {
+    let rgb = v.starts_with("#")
+    if !rgb && !v.starts_with("0x") && !v.starts_with("0X") { fail Bad { msg: "expected #RRGGBB, #RRGGBBAA or 0xAARRGGBB" } }
+    let digits = v[if rgb { 1 } else { 2 }..]
+    let n = digits.len()
+    if n == 0 || n > 8 || digits.starts_with("+") || (rgb && n != 6 && n != 8) { fail Bad { msg: "expected #RRGGBB, #RRGGBBAA or 0xAARRGGBB" } }
+    let c = (std.num.parse_u64_radix(digits, 16) catch { _ => fail Bad { msg: "expected a hexadecimal color" } }).to_u32()
+    if !rgb { c } else if n == 6 { c | 0xff000000 } else { c.rotate_right(8) }
+}
+
+/// Splits `text` at the first `sep`, trimming both halves.
+priv fn halves(text: str, sep: str, msg: str) -> (str, str) fails { Bad } {
+    let at = text.find(sep) catch { _ => fail Bad { msg: msg.clone() } }
+    (text[..at].trim().clone(), text[at + sep.len()..].trim().clone())
+}
+
+pub fn Paint.parse(v: str) -> Paint fails { Bad } {
+    if v == "accent" { return Paint { kind: .Accent, a: 0xff000000 } }
+    if !v.ends_with(")") { return Paint { a: argb(v)? } }
+    let (name, args) = halves(v[..v.len() - 1], "(", "invalid color")?
+    if name == "glow" { return Paint { kind: .Glow, a: argb(args)? } }
+    if name != "appearance" && name != "gradient" { fail Bad { msg: "expected appearance, glow or gradient" } }
+    let (x, y) = halves(args, ",", "$name needs two colors")?
+    if name == "appearance" { return Paint { kind: .Appearance, a: argb(x)?, b: argb(y)? } }
+    let (k1, v1) = halves(x, "=", "invalid gradient stop")?
+    let (k2, v2) = halves(y, "=", "invalid gradient stop")?
+    let c1 = argb(v1)?
+    let c2 = argb(v2)?
+    match "$k1 $k2" {
+        "top_left bottom_right" => Paint { kind: .Gradient, a: c1, b: c2, falling: true }
+        "bottom_right top_left" => Paint { kind: .Gradient, a: c2, b: c1, falling: true }
+        "bottom_left top_right" => Paint { kind: .Gradient, a: c1, b: c2 }
+        "top_right bottom_left" => Paint { kind: .Gradient, a: c2, b: c1 }
+        _ => fail Bad { msg: "gradient needs opposite corners" }
+    }
+}
+
+priv fn number(v: str, lo: f64, hi: f64) -> f64 fails { Bad } {
+    let n = std.num.parse_f64(v) ?? std.f64.NAN
+    if !(n >= lo && n <= hi) { fail Bad { msg: "expected a number from $lo to $hi" } }
+    n
+}
+
+priv fn flag(v: str) -> bool fails { Bad } {
+    match v {
+        "on" | "true" => true
+        "off" | "false" => false
+        _ => fail Bad { msg: "expected true or false" }
+    }
+}
+
+/// Applies one style setting; false if `key` is not a style setting.
+pub fn Style.set(mut s: Style, key: str, v: str) -> bool fails { Bad } {
+    match key {
+        "color" | "active_color" => s.active = Paint.parse(v)?
+        "inactive_color" => s.inactive = Paint.parse(v)?
+        "background_color" => s.background = argb(v)?
+        "width" => s.width = number(v, 0.1, 100.0)?
+        "style" | "corner_radius" => s.radius = match v {
+            "auto" | "round" => .None
+            "square" => .Some(0.0)
+            "uniform" => .Some(9.0)
+            _ => .Some(number(v, 0.0, 500.0)?)
+        }
+        "placement" => s.placement = match v {
+            "outside" => .Outside
+            "center" => .Center
+            "inside" => .Inside
+            _ => fail Bad { msg: "expected outside, center, or inside" }
+        }
+        "order" => s.below = match v {
+            "above" => false
+            "below" => true
+            _ => fail Bad { msg: "expected above or below" }
+        }
+        "hidpi" => s.hidpi = flag(v)?
+        _ => return false
+    }
+    true
+}
+
+/// Applies every pair or, on failure, none of them.
+pub fn Config.apply(mut c: Config, pairs: Vec<(str, str)>) fails { Bad } {
+    let next = c.clone()
+    for p in pairs {
+        let v: str = p.1
+        try {
+            match p.0 {
+                "enabled" => next.enabled = flag(v)?
+                "ax_focus" => next.ax_focus = flag(v)?
+                "suppress_maximized" => next.suppress_maximized = flag(v)?
+                "exclude_apps" => next.exclude_apps = names(v)
+                "blacklist" => next.blacklist = names(v)
+                "whitelist" => next.whitelist = names(v)
+                key => if !next.style.set(key, v)? { fail Bad { msg: "unknown setting" } }
+            }
+        } catch { Bad { msg } => fail Bad { msg: "${p.0}: $msg" } }
+    }
+    c = move next
+}
+
+priv fn names(v: str) -> Vec<str> { [n.trim().clone() for n in v.split("\n") if !n.trim().is_empty()] }
+
+/// Reads `key=value` arguments, where lists are comma-separated.
+pub fn pairs_of_args(args: Vec<str>) -> Vec<(str, str)> fails { Bad } {
+    let out: Vec<(str, str)> = []
+    for a in args {
+        let (key, v) = halves(a, "=", "expected key=value")?
+        let list = key == "exclude_apps" || key == "blacklist" || key == "whitelist"
+        out.push((key.clone(), if list { v.replace(",", "\n") } else { v.clone() }))
+    }
+    out
+}
+
+pub fn pairs_of_toml(text: str) -> Vec<(str, str)> fails { Bad } {
+    let doc = toml.parse(text) catch { e => fail Bad { msg: "line ${e.line}: ${e.msg}" } }
+    let toml.Value.Table { entries } = doc else { return [] }
+    let out: Vec<(str, str)> = []
+    for e in entries { out.push((e.key.clone(), text_of(e.key, e.value)?)) }
+    out
+}
+
+priv fn text_of(key: str, v: toml.Value) -> str fails { Bad } {
+    match v {
+        .Str(s) => s.clone()
+        .Int(n) => "$n"
+        .Float(n) => "$n"
+        .Bool(b) => "$b"
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for i in items { parts.push(text_of(key, i)?) }
+            std.text.join(parts, "\n")
+        }
+        _ => fail Bad { msg: "$key: unsupported value" }
+    }
+}
+
+fn hex(c: u32) -> str {
+    let b: Vec<u8> = b"0x"
+    b.push_hex(c.to_u64(), 8, .Lower)
+    b.to_str() ?? ""
+}
+
+priv fn Paint.text(p: Paint) -> str {
+    let a = hex(p.a)
+    let b = hex(p.b)
+    match p.kind {
+        .Solid => a
+        .Glow => "glow($a)"
+        .Accent => "accent"
+        .Appearance => "appearance($a,$b)"
+        .Gradient => if p.falling { "gradient(top_left=$a,bottom_right=$b)" } else { "gradient(bottom_left=$a,top_right=$b)" }
+    }
+}
+
+pub fn Config.text(c: Config) -> str {
+    let s = c.style
+    let radius = if s.radius is .Some(r) { "$r" } else { "\"auto\"" }
+    let placement = match s.placement { .Outside => "outside", .Center => "center", .Inside => "inside" }
+    let order = if s.below { "below" } else { "above" }
+    """
+    color = "${s.active.text()}"
+    inactive_color = "${s.inactive.text()}"
+    background_color = "${hex(s.background)}"
+    width = ${s.width}
+    corner_radius = $radius
+    placement = "$placement"
+    order = "$order"
+    hidpi = ${s.hidpi}
+    enabled = ${c.enabled}
+    suppress_maximized = ${c.suppress_maximized}
+    ax_focus = ${c.ax_focus}
+    exclude_apps = ${list(c.exclude_apps)}
+    blacklist = ${list(c.blacklist)}
+    whitelist = ${list(c.whitelist)}
+    """
+}
+
+priv fn list(v: Vec<str>) -> str { if v.is_empty() { "[]" } else { "[\"${std.text.join(v, "\", \"")}\"]" } }

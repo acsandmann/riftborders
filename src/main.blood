@@ -1,0 +1,98 @@
+namespace riftborders
+
+const VERSION: str = "0.5.0" // Keep equal to package.blood; CI checks.
+const USAGE: str = "riftborders [stop|reload|status|enable|disable|config|doctor] [--config PATH] [--janky] [key=value ...]\nConfig: ~/.config/riftborders/config.toml. Run 'riftborders reload' after editing.\n"
+
+fn config_path() -> str needs { std.sys.Env } fails { Bad } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !base.starts_with("/") {
+        let .Some(home) = std.sys.Env.var("HOME") else { fail Bad { msg: "HOME is not set" } }
+        base = "$home/.config"
+    }
+    "$base/riftborders/config.toml"
+}
+
+/// Sends `args` to the running daemon and returns its answer, or `.None` if there is no daemon.
+fn ask(args: Vec<str>) -> Option<str> needs { Native } fails { Bad } {
+    let name = "$PORT.${C.getpid()}"
+    let .Some(inbox) = Inbox.open(name) else { fail Bad { msg: "cannot open a reply port" } }
+    if !send(PORT, "$name\0${std.text.join(args, "\0")}") { return .None }
+    let deadline = C.now() + 3.0
+    while C.now() < deadline {
+        if inbox.mail() is .Some(reply) {
+            if reply.starts_with("+") { return .Some(reply[1..].clone()) }
+            fail Bad { msg: if reply.is_empty() { "invalid daemon response" } else { reply[1..].clone() } }
+        }
+        let _ = C.loop_run(C.loop_mode().read(), deadline - C.now(), true)
+    }
+    fail Bad { msg: "RiftBorders did not answer" }
+}
+
+/// Restarts the program in place with malloc's low-memory mode, which it reads only at launch.
+/// The mode saves over a megabyte, mostly in system frameworks.
+fn save_memory() needs { C, std.sys.Env, std.Unsafe } {
+    if std.sys.Env.var("MallocSpaceEfficient") is .Some(_) { return }
+    let path = [0u8; 1024]
+    let size: u32 = 1024
+    if C.env_set(c"MallocSpaceEfficient", c"1", 1) == 0 && C.program(mut path, mut size) == 0 { let _ = C.exec(path, C.program_args().read()) }
+}
+
+fn start(args: Vec<str>) -> str needs { Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Bad, Fault } {
+    let program = std.sys.Env.arg(0) ?? ""
+    let legacy = program == "borders" || program.ends_with("/borders")
+    let path: Option<str> = .None
+    let options: Vec<str> = []
+    let command = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--help" | "-h" | "help" => return USAGE
+            "--version" | "-v" | "-V" | "version" => return "riftborders $VERSION"
+            "--janky" => legacy = true
+            "--config" => {
+                if i == args.len() { fail Bad { msg: "--config needs a path" } }
+                path = .Some(args[i].clone())
+                i += 1
+            }
+            "stop" | "reload" | "status" | "doctor" | "enable" | "disable" | "config" if command.is_empty() => command = a.clone()
+            _ => if a.contains("=") { options.push(a.clone()) } else { fail Bad { msg: "unknown argument: $a" } }
+        }
+    }
+    let explicit = path is .Some(_)
+    let source = Source { path: if path is .Some(p) { p.clone() } else { config_path()? }, explicit, options, legacy }
+    if !command.is_empty() {
+        if source.explicit || !source.options.is_empty() { fail Bad { msg: "commands do not accept startup options" } }
+        if ask([command.clone()])? is .Some(reply) { return reply }
+        return match command {
+            "status" | "doctor" => "stopped"
+            "config" => source.read()?.text()
+            _ => fail Bad { msg: "RiftBorders is not running" }
+        }
+    }
+    if !source.explicit && !source.options.is_empty() { if ask(source.options)? is .Some(reply) { return reply } }
+    save_memory()
+    let .Some(inbox) = Inbox.open(PORT) else { fail Bad { msg: "RiftBorders is already running" } }
+    run(move source, inbox)?
+    ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } { provide { C } {
+        try {
+            let reply = start(std.os.args())?
+            if !reply.is_empty() { std.sys.Stdio.write_out(if reply.ends_with("\n") { reply } else { "$reply\n" })? }
+            0
+        } catch {
+            Bad { msg } => complain(msg)
+            Fault { call, code } => complain("$call failed ($code)")
+            std.sys.IoError { .. } => 1
+        }
+    } }
+}
+
+fn complain(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("riftborders: $msg")
+    1
+}

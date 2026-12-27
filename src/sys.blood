@@ -1,0 +1,313 @@
+/// SkyLight, Core Animation and Core Foundation bindings. Object references are plain words; the
+/// owner of a Create or Copy result calls `C.release`.
+namespace riftborders
+
+@derive(Copy, Eq) @repr(C) pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+@derive(Copy, Eq) @repr(C) pub struct Rect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+@derive(Copy) @repr(C) pub struct Affine { a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64 }
+@derive(Copy) @repr(transparent) pub struct Ref { priv raw: u64 }
+
+pub fn ref(raw: u64) -> Ref { Ref { raw } }
+
+/// A SkyLight or Core Animation call that failed.
+pub struct Fault { pub call: str, pub code: i32 = 0 }
+
+/// The version-0 context record Core Foundation copies for mach and message ports.
+@derive(Copy) @repr(C) pub struct Context { version: i64 = 0, pub info: u64, retain: u64 = 0, release: u64 = 0, describe: u64 = 0 }
+
+pub shareable extern service C {
+    fn connection() -> i32 = "SLSMainConnectionID"
+    // Windows we create.
+    fn window_new(cid: i32, kind: i32, shape: u64, opaque: u64, options: i32, mut tags: u64, x: f32, y: f32, bits: i32, mut wid: u32, context: u64) -> i32 = "SLSNewWindowWithOpaqueShapeAndContext"
+    fn window_release(cid: i32, wid: u32) -> i32 = "SLSReleaseWindow"
+    fn window_shadow(wid: u32, properties: u64) -> i32 = "SLSWindowSetShadowProperties"
+    fn window_opacity(cid: i32, wid: u32, opaque: bool) -> i32 = "SLSSetWindowOpacity"
+    fn window_order(cid: i32, wid: u32, order: i32, relative: u32) -> i32 = "SLSOrderWindow"
+    fn window_property(cid: i32, wid: u32, key: u64, value: u64) -> i32 = "SLSSetWindowProperty"
+    fn window_tag(cid: i32, wid: u32, mut tags: u64, bits: i32) -> i32 = "SLSSetWindowTags"
+    fn window_untag(cid: i32, wid: u32, mut tags: u64, bits: i32) -> i32 = "SLSClearWindowTags"
+    fn window_shape(cid: i32, wid: u32, x: f32, y: f32, shape: u64) -> i32 = "SLSSetWindowShape"
+    fn window_context(cid: i32, wid: u32, options: u64) -> u64 = "SLWindowContextCreate"
+    fn window_flush(cid: i32, wid: u32, dirty: u64) -> i32 = "SLSFlushWindowContentRegion"
+    fn window_spaces(cid: i32, mask: i32, wids: u64) -> u64 = "SLSCopySpacesForWindows"
+    fn window_to_space(cid: i32, wids: u64, space: u64) = "SLSMoveWindowsToManagedSpace"
+    // Their Core Animation surfaces.
+    fn surface_add(cid: i32, wid: u32, mut sid: u32) -> i32 = "SLSAddSurface"
+    fn surface_remove(cid: i32, wid: u32, sid: u32) -> i32 = "SLSRemoveSurface"
+    fn surface_bind(cid: i32, wid: u32, sid: u32, options: i32, unknown: i32, context: u32) -> i32 = "SLSBindSurface"
+    fn surface_bounds(cid: i32, wid: u32, sid: u32, move bounds: Rect) -> i32 = "SLSSetSurfaceBounds"
+    fn surface_resolution(cid: i32, wid: u32, sid: u32, scale: f64) -> i32 = "SLSSetSurfaceResolution"
+    fn surface_opacity(cid: i32, wid: u32, sid: u32, opaque: bool) -> i32 = "SLSSetSurfaceOpacity"
+    fn surface_color_space(cid: i32, wid: u32, sid: u32, space: u64) -> i32 = "SLSSetSurfaceColorSpace"
+    fn surface_order(cid: i32, wid: u32, sid: u32, order: i32, relative: u32) -> i32 = "SLSOrderSurface"
+    fn surface_flush(cid: i32, wid: u32, sid: u32, options: i32) -> i32 = "SLSFlushSurface"
+    // Batched changes.
+    fn updates_off(cid: i32) -> i32 = "SLSDisableUpdate"
+    fn updates_on(cid: i32) -> i32 = "SLSReenableUpdate"
+    fn tx_new(cid: i32) -> u64 = "SLSTransactionCreate"
+    fn tx_level(tx: u64, wid: u32, level: i32) = "SLSTransactionSetWindowLevel"
+    fn tx_sublevel(tx: u64, wid: u32, level: i32) = "SLSTransactionSetWindowSubLevel"
+    fn tx_shape(tx: u64, wid: u32, x: f32, y: f32, shape: u64) = "SLSTransactionSetWindowShape"
+    fn tx_surface(tx: u64, wid: u32, sid: u32, move bounds: Rect) = "SLSTransactionSetSurfaceBounds"
+    fn tx_move(tx: u64, wid: u32, move to: Point) = "SLSTransactionMoveWindowWithGroup"
+    fn tx_order(tx: u64, wid: u32, order: i32, relative: u32) = "SLSTransactionOrderWindow"
+    fn tx_commit(tx: u64, options: u32) = "SLSTransactionCommit"
+    // Everyone's windows.
+    fn query_new(values: u64) -> u64 = "SLSWindowQueryCreate"
+    fn query_ids(cid: i32, wids: u64, flags: i32) -> u64 = "SLSWindowQueryWindows"
+    fn query_run(cid: i32, query: u64, flags: i32) -> u64 = "SLSWindowQueryRun"
+    fn query_windows(result: u64) -> u64 = "SLSWindowQueryResultCopyWindows"
+    @c_symbol("SLSWindowQueryKeyWorkspaceWindowListOptions") fn query_options() -> std.ffi.Ptr<u64>
+    @c_symbol("SLSWindowQueryKeyOwner") fn query_owner() -> std.ffi.Ptr<u64>
+    @c_symbol("SLSWindowQueryKeySpaces") fn query_spaces() -> std.ffi.Ptr<u64>
+    fn iter_count(it: u64) -> i32 = "SLSWindowIteratorGetCount"
+    fn iter_next(it: u64) -> bool = "SLSWindowIteratorAdvance"
+    fn iter_id(it: u64) -> u32 = "SLSWindowIteratorGetWindowID"
+    fn iter_parent(it: u64) -> u32 = "SLSWindowIteratorGetParentID"
+    fn iter_tags(it: u64) -> u64 = "SLSWindowIteratorGetTags"
+    fn iter_attributes(it: u64) -> u64 = "SLSWindowIteratorGetAttributes"
+    fn iter_level(it: u64) -> i32 = "SLSWindowIteratorGetLevel"
+    fn iter_bounds(it: u64) -> Rect = "SLSWindowIteratorGetBounds"
+    fn iter_alpha(it: u64) -> f32 = "SLSWindowIteratorGetAlpha"
+    fn bounds_of(cid: i32, wid: u32, mut frame: Rect) -> i32 = "SLSGetWindowBounds"
+    fn level_of(cid: i32, wid: u32, mut level: i32) -> i32 = "SLSGetWindowLevel"
+    fn sublevel_of(cid: i32, wid: u32) -> i32 = "SLSGetWindowSubLevel"
+    fn owner_of(cid: i32, wid: u32, mut owner: i32) -> i32 = "SLSGetWindowOwner"
+    fn ordered_in(cid: i32, wid: u32, mut ordered: u8) -> i32 = "SLSWindowIsOrderedIn"
+    fn pid_of(owner: i32, mut pid: i32) -> i32 = "SLSConnectionGetPID"
+    fn key_process(mut psn: u64, mut fallback: u8) -> i32 = "SLPSGetKeyFocusProcess"
+    fn owner_of_psn(cid: i32, mut psn: u64, mut owner: i32) -> i32 = "SLSGetConnectionIDForPSN"
+    // Displays and Spaces.
+    fn display_list(max: u32, @ptr mut ids: [u32], mut count: u32) -> i32 = "CGGetActiveDisplayList"
+    fn display_bounds(id: u32) -> Rect = "CGDisplayBounds"
+    fn display_main() -> u32 = "CGMainDisplayID"
+    fn display_mode(id: u32) -> u64 = "CGDisplayCopyDisplayMode"
+    fn mode_width(mode: u64) -> u64 = "CGDisplayModeGetWidth"
+    fn mode_pixels(mode: u64) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn mode_now(id: u32, mut mode: i32) -> i32 = "SLSGetCurrentDisplayMode"
+    fn mode_about(id: u32, mode: i32, @ptr mut out: [u32], size: i32) -> i32 = "SLSGetDisplayModeDescriptionOfLength"
+    fn display_name(cid: i32, move frame: Rect) -> u64 = "SLSCopyBestManagedDisplayForRect"
+    fn display_spaces(cid: i32) -> u64 = "SLSCopyManagedDisplaySpaces"
+    fn space_type(cid: i32, space: u64) -> i32 = "SLSSpaceGetType"
+    // Notifications.
+    fn event_port(cid: i32, mut port: u32) -> i32 = "SLSGetEventPort"
+    fn event_next(cid: i32) -> u64 = "SLEventCreateNextEvent"
+    fn notify_global(f: std.ffi.CFn<fn(u32, u64, u64, u64) -> ()>, event: u32, context: u64) -> i32 = "SLSRegisterNotifyProc"
+    fn notify_local(cid: i32, f: std.ffi.CFn<fn(u32, u64, u64, u64) -> ()>, event: u32, context: u64) -> i32 = "SLSRegisterConnectionNotifyProc"
+    fn notify_windows(cid: i32, @ptr wids: [u32], count: i32) -> i32 = "SLSRequestNotificationsForWindows"
+    fn notify_displays(f: std.ffi.CFn<fn(u32, u32, u64) -> ()>, context: u64) -> i32 = "CGDisplayRegisterReconfigurationCallback"
+    fn app_target() -> u64 = "GetApplicationEventTarget"
+    fn app_handler(target: u64, f: std.ffi.CFn<fn(u64, u64, u64) -> i32>, count: u32, @ptr types: [u32], context: u64, out: u64) -> i32 = "InstallEventHandler"
+    fn center() -> u64 = "CFNotificationCenterGetDistributedCenter"
+    fn center_add(center: u64, observer: u64, f: std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>, name: u64, object: u64, behavior: i64) = "CFNotificationCenterAddObserver"
+    @c_symbol("riftborders_window") fn on_window() -> std.ffi.CFn<fn(u32, u64, u64, u64) -> ()>
+    @c_symbol("riftborders_display") fn on_display() -> std.ffi.CFn<fn(u32, u32, u64) -> ()>
+    @c_symbol("riftborders_front") fn on_front() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("riftborders_system") fn on_system() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("riftborders_drain") fn on_drain() -> std.ffi.CFn<fn(u64, u64, i64, u64) -> ()>
+    @c_symbol("riftborders_message") fn on_message() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> u64>
+    @c_symbol("riftborders_nop") fn on_nop() -> std.ffi.CFn<fn(u64) -> ()>
+    // Run loop and message ports.
+    fn loop_current() -> u64 = "CFRunLoopGetCurrent"
+    fn loop_add(run_loop: u64, source: u64, mode: u64) = "CFRunLoopAddSource"
+    fn loop_run(mode: u64, seconds: f64, once: bool) -> i32 = "CFRunLoopRunInMode"
+    fn loop_stop(run_loop: u64) = "CFRunLoopStop"
+    @c_symbol("kCFRunLoopDefaultMode") fn loop_mode() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFRunLoopCommonModes") fn loop_common() -> std.ffi.Ptr<u64>
+    fn mach_wrap(alloc: u64, port: u32, f: std.ffi.CFn<fn(u64, u64, i64, u64) -> ()>, context: Context, owned: u64) -> u64 = "CFMachPortCreateWithPort"
+    fn mach_source(alloc: u64, port: u64, order: i64) -> u64 = "CFMachPortCreateRunLoopSource"
+    fn port_local(alloc: u64, name: u64, f: std.ffi.CFn<fn(u64, i32, u64, u64) -> u64>, context: Context, owned: u64) -> u64 = "CFMessagePortCreateLocal"
+    fn port_remote(alloc: u64, name: u64) -> u64 = "CFMessagePortCreateRemote"
+    fn port_source(alloc: u64, port: u64, order: i64) -> u64 = "CFMessagePortCreateRunLoopSource"
+    fn port_send(port: u64, id: i32, data: u64, send_timeout: f64, reply_timeout: f64, reply_mode: u64, reply: u64) -> i32 = "CFMessagePortSendRequest"
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    fn dispatch(queue: u64, context: u64, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f"
+    fn is_main() -> i32 = "pthread_main_np"
+    fn now() -> f64 = "CFAbsoluteTimeGetCurrent"
+    // Core Foundation values.
+    fn retain(object: u64) -> u64 = "CFRetain"
+    fn release(object: u64) = "CFRelease"
+    fn equal(a: u64, b: u64) -> bool = "CFEqual"
+    fn string_new(alloc: u64, text: [u8], encoding: u32, external: bool) -> u64 = "CFStringCreateWithBytes"
+    fn string_get(s: u64, @ptr mut out: [u8], size: i64, encoding: u32) -> bool = "CFStringGetCString"
+    fn number_new(alloc: u64, kind: i64, mut value: i64) -> u64 = "CFNumberCreate"
+    fn number_int(n: u64, kind: i64, mut out: i64) -> bool = "CFNumberGetValue"
+    fn number_float(n: u64, kind: i64, mut out: f64) -> bool = "CFNumberGetValue"
+    fn array_new(alloc: u64, items: [u64], callbacks: std.ffi.Ptr<u8>) -> u64 = "CFArrayCreate"
+    fn array_len(a: u64) -> i64 = "CFArrayGetCount"
+    fn array_at(a: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn array_growing(alloc: u64, max: i64, callbacks: std.ffi.Ptr<u8>) -> u64 = "CFArrayCreateMutable"
+    fn array_push(a: u64, item: u64) = "CFArrayAppendValue"
+    fn array_drop(a: u64, i: i64) = "CFArrayRemoveValueAtIndex"
+    fn dict_new(alloc: u64, @ptr keys: [u64], @ptr values: [u64], count: i64, key_calls: std.ffi.Ptr<u8>, value_calls: std.ffi.Ptr<u8>) -> u64 = "CFDictionaryCreate"
+    fn dict_at(d: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn data_new(alloc: u64, bytes: [u8]) -> u64 = "CFDataCreate"
+    fn data_len(d: u64) -> u64 = "CFDataGetLength"
+    fn data_ptr(d: u64) -> std.ffi.Ptr<u8> = "CFDataGetBytePtr"
+    fn preference(key: u64, app: u64, user: u64, host: u64) -> u64 = "CFPreferencesCopyValue"
+    fn preference_sync(app: u64, user: u64, host: u64) -> bool = "CFPreferencesSynchronize"
+    @c_symbol("kCFTypeArrayCallBacks") fn array_calls() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") fn key_calls() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryValueCallBacks") fn value_calls() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFBooleanTrue") fn yes() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFPreferencesAnyApplication") fn any_app() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFPreferencesCurrentUser") fn this_user() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFPreferencesAnyHost") fn any_host() -> std.ffi.Ptr<u64>
+    // Drawing.
+    fn area(frame: Rect, mut out: u64) -> i32 = "CGSNewRegionWithRect"
+    fn area_empty() -> u64 = "CGRegionCreateEmptyRegion"
+    fn color(r: f64, g: f64, b: f64, a: f64) -> u64 = "CGColorCreateGenericRGB"
+    fn color_space() -> u64 = "CGColorSpaceCreateDeviceRGB"
+    fn bitmap(data: u64, w: u64, h: u64, bits: u64, row: u64, space: u64, info: u32) -> u64 = "CGBitmapContextCreate"
+    fn bitmap_image(g: u64) -> u64 = "CGBitmapContextCreateImage"
+    fn draw_scale(g: u64, x: f64, y: f64) = "CGContextScaleCTM"
+    fn draw_path(g: u64, path: u64) = "CGContextAddPath"
+    fn draw_clip(g: u64) = "CGContextEOClip"
+    fn draw_shadow(g: u64, move offset: Point, blur: f64, color: u64) = "CGContextSetShadowWithColor"
+    fn draw_color(g: u64, color: u64) = "CGContextSetFillColorWithColor"
+    fn draw_fill(g: u64) = "CGContextEOFillPath"
+    fn draw_clear(g: u64, move area: Rect) = "CGContextClearRect"
+    fn draw_flush(g: u64) = "CGContextFlush"
+    fn path_new() -> u64 = "CGPathCreateMutable"
+    fn path_rect(p: u64, t: Affine, move r: Rect) = "CGPathAddRect"
+    fn path_move(p: u64, t: Affine, x: f64, y: f64) = "CGPathMoveToPoint"
+    fn path_line(p: u64, t: Affine, x: f64, y: f64) = "CGPathAddLineToPoint"
+    fn path_curve(p: u64, t: Affine, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) = "CGPathAddCurveToPoint"
+    fn path_close(p: u64) = "CGPathCloseSubpath"
+    // Core Animation and AppKit.
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("CALayer") fn layer_class() -> Ref
+    @objc_class("CAGradientLayer") fn gradient_class() -> Ref
+    @objc_class("CAContext") fn context_class() -> Ref
+    @objc_class("CATransaction") fn animation() -> Ref
+    @objc("new") fn new(class: Ref) -> u64
+    @objc("contextWithCGSConnection:options:") fn context(class: Ref, cid: u32, options: u64) -> u64
+    @objc("contextId") fn context_id(context: Ref) -> u32
+    @objc("setLayer:") fn context_layer(context: Ref, layer: u64)
+    @objc("invalidate") fn context_end(context: Ref)
+    @objc("begin") fn animation_begin(class: Ref)
+    @objc("setDisableActions:") fn animation_off(class: Ref, off: bool)
+    @objc("commit") fn animation_commit(class: Ref)
+    @objc("flush") fn animation_flush(class: Ref)
+    @objc("addSublayer:") fn layer_add(layer: Ref, child: u64)
+    @objc("setFrame:") fn layer_frame(layer: Ref, move frame: Rect)
+    @objc("setContents:") fn layer_contents(layer: Ref, image: u64)
+    @objc("setContentsScale:") fn layer_scale(layer: Ref, scale: f64)
+    @objc("setContentsCenter:") fn layer_center(layer: Ref, move center: Rect)
+    @objc("setMask:") fn layer_mask(layer: Ref, mask: u64)
+    @objc("setBackgroundColor:") fn layer_color(layer: Ref, color: u64)
+    @objc("setCornerRadius:") fn layer_radius(layer: Ref, radius: f64)
+    @objc("setCornerCurve:") fn layer_curve(layer: Ref, curve: u64)
+    @c_symbol("kCACornerCurveContinuous") fn continuous() -> std.ffi.Ptr<u64>
+    @objc("setStartPoint:") fn gradient_start(layer: Ref, move at: Point)
+    @objc("setEndPoint:") fn gradient_end(layer: Ref, move at: Point)
+    @objc("setColors:") fn gradient_colors(layer: Ref, colors: u64)
+    @objc_class("NSColor") fn color_class() -> Ref
+    @objc_class("NSColorSpace") fn space_class() -> Ref
+    @objc("controlAccentColor") fn accent(class: Ref) -> u64
+    @objc("sRGBColorSpace") fn srgb(class: Ref) -> u64
+    @objc("colorUsingColorSpace:") fn color_in(color: Ref, space: u64) -> u64
+    @objc("redComponent") fn red(color: Ref) -> f64
+    @objc("greenComponent") fn green(color: Ref) -> f64
+    @objc("blueComponent") fn blue(color: Ref) -> f64
+    @objc_class("NSScreen") fn screen_class() -> Ref
+    @objc("screens") fn screens(class: Ref) -> u64
+    @objc("visibleFrame") fn screen_area(screen: Ref) -> Rect
+    @objc_class("NSRunningApplication") fn app_class() -> Ref
+    @objc("runningApplicationWithProcessIdentifier:") fn app(class: Ref, pid: i32) -> u64
+    @objc("bundleIdentifier") fn app_bundle(app: Ref) -> u64
+    @objc("localizedName") fn app_name(app: Ref) -> u64
+    // Accessibility and processes.
+    fn ax_trusted() -> bool = "AXIsProcessTrusted"
+    fn ax_app(pid: i32) -> u64 = "AXUIElementCreateApplication"
+    fn ax_timeout(element: u64, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
+    fn ax_get(element: u64, name: u64, mut value: u64) -> i32 = "AXUIElementCopyAttributeValue"
+    fn ax_window(element: u64, mut wid: u32) -> i32 = "_AXUIElementGetWindow"
+    fn process_name(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_name"
+    fn env_set(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv"
+    fn program(@ptr mut out: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath"
+    fn program_args() -> std.ffi.Ptr<u64> = "_NSGetArgv"
+    fn exec(@ptr path: [u8], args: u64) -> i32 = "execv"
+    fn getpid() -> i32 = "getpid"
+    fn lock(at: u64) = "os_unfair_lock_lock"
+    fn unlock(at: u64) = "os_unfair_lock_unlock"
+    fn sysctl(name: std.ffi.CStr, @ptr mut out: [u8], mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname"
+    // Cross-process sublevels.
+    fn image_of(address: u64) -> u64 = "_dyld_get_image_header_containing_address"
+    fn compare(a: u64, b: std.ffi.CStr) -> i32 = "strcmp"
+    fn reply_port() -> u32 = "mig_get_special_reply_port"
+    fn reply_port_drop(port: u32) = "mig_dealloc_special_reply_port"
+    fn mach_msg(@ptr mut message: [u32], options: i32, send: u32, receive: u32, port: u32, timeout: u32, notify: u32) -> i32 = "mach_msg"
+    fn mach_drop(@ptr mut message: [u32]) = "mach_msg_destroy"
+    @indirect fn connection_port(f: u64, cid: i32) -> u32
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    // Symbols some macOS versions lack.
+    fn symbol(handle: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn display_seed(f: u64) -> u32
+    @indirect fn window_move(f: u64, cid: i32, wid: u32, to: Point, seed: u32) -> i32
+    @indirect fn iter_ref(f: u64, it: u64, index: i64) -> u64
+    @indirect fn iter_int(f: u64, it: u64) -> i32
+    @indirect fn iter_in(f: u64, it: u64, space: u64) -> bool
+}
+
+pub bundle Native = { C, std.Unsafe }
+
+/// Fails naming `call` unless `code` is zero.
+pub fn ok(code: i32, call: str) fails { Fault } { if code != 0 { fail Fault { call: call.clone(), code } } }
+
+pub fn cf_string(s: str) -> u64 needs { C } { C.string_new(0, s, 0x08000100, false) }
+pub fn cf_number(n: i64) -> u64 needs { C } {
+    let v = n
+    C.number_new(0, 4, mut v)
+}
+
+/// An array or a dictionary that takes over the caller's references to its items.
+pub fn cf_array(items: [u64]) -> u64 needs { C } {
+    let out = C.array_new(0, items, C.array_calls())
+    for i in items { C.release(i) }
+    out
+}
+
+pub fn cf_dict(keys: [u64], values: [u64]) -> u64 needs { C } {
+    let out = C.dict_new(0, keys, values, keys.len().to_i64(), C.key_calls(), C.value_calls())
+    for v in values { C.release(v) }
+    out
+}
+
+pub fn cf_int(n: u64) -> i64 needs { C } {
+    let out: i64 = 0
+    if n != 0 { let _ = C.number_int(n, 4, mut out) }
+    out
+}
+
+pub fn cf_float(n: u64) -> f64 needs { C } {
+    let out = std.f64.NAN
+    if n != 0 { let _ = C.number_float(n, 13, mut out) }
+    out
+}
+
+pub fn cf_text(s: u64) -> str needs { C } {
+    let buf = [0u8; 512]
+    if s == 0 || !C.string_get(s, mut buf, 512, 0x08000100) { return "" }
+    until_nul(buf)
+}
+
+pub fn until_nul(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    buf[..n].to_str() ?? ""
+}
+
+/// Looks up a borrowed dictionary value.
+pub fn cf_get(dict: u64, key: str) -> u64 needs { C } {
+    if dict == 0 { return 0 }
+    let k = cf_string(key)
+    let out = C.dict_at(dict, k)
+    C.release(k)
+    out
+}
+
+priv fn channel(c: u32, shift: u32) -> f64 { ((c >> shift) & 255).to_f64() / 255.0 }
+
+pub fn argb_color(c: u32) -> u64 needs { C } { C.color(channel(c, 16), channel(c, 8), channel(c, 0), channel(c, 24)) }
