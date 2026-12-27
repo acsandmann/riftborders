@@ -1,6 +1,6 @@
 Package {
     name: "riftborders"
-    version: "0.5.0;"
+    version: "0.5.0"
     entry: "riftborders.main"
     src: "src"
     toolchain: "0.0.24"

@@ -36,6 +36,7 @@ struct State {
     overrides: Vec<Override> = []
     /// Windows of the focused app, any of which may take focus next.
     siblings: Vec<u32> = []
+    /// Windows macOS reports on. A hidden one stays, or nothing would tell of its return.
     tracked: Vec<u32> = []
     /// Mission Control's own windows, and the displays they cover.
     markers: Vec<u32> = []
@@ -205,7 +206,7 @@ fn State.scan(mut s: State, events: Vec<Event>, bits: u32) -> u32 needs { Native
     } else {
         if owner != 0 && !s.visit(C.query_run(C.connection(), s.near_query(owner), 6), events, bits, owner, mut focus, mut covered) { return RESCAN }
         let rest: Vec<u64> = []
-        for e in events { if !s.siblings.contains(e.id) && e.flags & (DESTROYED | REMOVED) == 0 { rest.push(cf_number(e.id.to_i64())) } }
+        for e in events { if !s.siblings.contains(e.id) && (e.flags & (DESTROYED | REMOVED) == 0 || e.flags & CREATED != 0) { rest.push(cf_number(e.id.to_i64())) } }
         if focus != 0 && !s.siblings.contains(focus) { rest.push(cf_number(focus.to_i64())) }
         if !rest.is_empty() {
             let wids = cf_array(rest)
@@ -214,6 +215,8 @@ fn State.scan(mut s: State, events: Vec<Event>, bits: u32) -> u32 needs { Native
         }
     }
     if key is .Some(_) { s.focus = focus }
+    // An app can take focus before its hidden windows return.
+    if owner != 0 && focus == 0 { retry |= FOCUS }
     if wide {
         if covered != s.overview { s.up.reorder = true }
         // Displays enter Mission Control one at a time.
@@ -325,7 +328,8 @@ fn State.drop_borders(mut s: State) needs { C } {
 /// Subscribes to the windows whose changes matter; false if SkyLight refused.
 fn State.track(mut s: State, inactive: bool) -> bool needs { Native } {
     s.inbox.follow(s.focus, inactive || !s.overrides.is_empty())
-    let ids = s.siblings.clone()
+    let ids = s.tracked.clone()
+    for id in s.siblings { ids.push(id) }
     for w in s.windows { ids.push(w.t.id) }
     for o in s.overrides { ids.push(o.id) }
     if s.focus != 0 { ids.push(s.focus) }
@@ -384,12 +388,16 @@ fn State.update(mut s: State, bits: u32, events: Vec<Event>, now: f64) needs { N
         s.psn = 0
     }
     if bits & RESCAN != 0 { s.overrides.retain { o => owner_of(o.id) == o.owner } }
+    if bits & DISPLAYS != 0 { s.tracked.retain { id => owner_of(id) != 0 } }
     let full = bits != 0
     let changed: Vec<Event> = []
     for e in events {
         if s.owns(e.id) { continue }
-        if e.flags & DESTROYED != 0 { s.overrides.retain { o => o.id != e.id } }
-        if e.flags & CREATED == 0 && !s.knows(e.id) { continue }
+        if e.flags & CREATED == 0 && !s.knows(e.id) && (e.flags & MEMBERSHIP == 0 || !s.tracked.contains(e.id)) { continue }
+        if e.flags & DESTROYED != 0 {
+            s.overrides.retain { o => o.id != e.id }
+            s.tracked.retain { id => id != e.id }
+        }
         changed.push(e)
         if e.flags & (MEMBERSHIP | CREATED | REMOVED | DESTROYED) != 0 || (e.flags & ORDER != 0 && e.id != s.focus) { full = true }
         if e.flags & RESIZED != 0 {
@@ -424,7 +432,7 @@ fn State.update(mut s: State, bits: u32, events: Vec<Event>, now: f64) needs { N
             retry |= RESCAN
             continue
         }
-        let turned = previous != s.focus && (w.t.id == previous || w.t.id == s.focus)
+        let turned = previous != s.focus && w.t.id == s.focus
         let reorder: Reorder = if s.up.reorder || flags & CREATED != 0 { .Force } else if turned || flags & (ORDER | MEMBERSHIP) != 0 { .Unpinned } else { .Keep }
         try { s.draw(k, reorder, awake && tracking)? } catch {
             Fault { call, code } => {
