@@ -17,13 +17,8 @@ or run `riftborders` directly instead of using a service.
 <summary>build from source</summary>
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.24
-git clone https://github.com/acsandmann/riftborders && cd riftborders
-~/.blood/bin/blood pkg fetch
-~/.blood/bin/blood build -o riftborders
+cargo install --git https://github.com/acsandmann/riftborders --locked
 ```
-
-riftborders is written in [blood](https://blood-lang.org). it needs macOS 15 or later.
 
 </details>
 

@@ -51,15 +51,19 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.24 # Caches the toolchain; keep in step with package.blood.
-      - run: blood pkg fetch
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-universal
+          cache-workspace-crates: true
       - name: Build and verify universal binary
         run: |
           set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
           mkdir dist
-          blood build --target macos-arm64 -o "$RUNNER_TEMP/arm64"
-          blood build --target macos-x64 -o "$RUNNER_TEMP/x86_64"
-          lipo -create "$RUNNER_TEMP"/{arm64,x86_64} -output dist/riftborders
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/riftborders -output dist/riftborders
           lipo dist/riftborders -verify_arch arm64
           lipo dist/riftborders -verify_arch x86_64
           chmod +x dist/riftborders
