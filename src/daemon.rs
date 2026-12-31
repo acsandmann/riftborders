@@ -84,7 +84,10 @@ impl State {
         if has_live {
             self.retry_attempt = 0;
         }
-        let drawable = self.config.enabled && desktop_awake();
+        if changes.any(DISPLAYS_CHANGED) {
+            invalidate_displays();
+        }
+        let drawable = self.config.enabled && desktop_awake(changes.any(INVALIDATE));
         let previous = self.focus.id;
         self.revision += 1;
         let mut retry = 0;
@@ -214,9 +217,6 @@ impl State {
         if changes.any(APPEARANCE) {
             invalidate_appearance();
             changes.desktop |= RESCAN;
-        }
-        if changes.any(DISPLAYS_CHANGED) {
-            invalidate_displays();
         }
         if changes.any(LOST_LIFECYCLE | INVALIDATE) {
             invalidate_process_cache();

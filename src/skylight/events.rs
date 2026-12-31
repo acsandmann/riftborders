@@ -6,7 +6,7 @@ use objc2_app_kit::{NSColor, NSColorSpace};
 use objc2_core_foundation::*;
 use objc2_core_graphics::{
     CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback,
-    CGDisplayRemoveReconfigurationCallback, CGError,
+    CGDisplayRemoveReconfigurationCallback, CGError, CGSessionCopyCurrentDictionary,
 };
 
 use super::{
@@ -39,7 +39,6 @@ pub const CHECK_SIBLINGS: u32 = 1 << 20;
 
 static MOTION: AtomicU64 = AtomicU64::new(0);
 const TRACK_INACTIVE: u64 = 1 << 32;
-static SLEEPING: AtomicBool = AtomicBool::new(false);
 pub static TRACE: AtomicBool = AtomicBool::new(false);
 const MAX_PENDING_WINDOWS: usize = 1024;
 
@@ -148,8 +147,6 @@ pub fn request(bits: u32) { enqueue(bits, None); }
 
 const DESKTOP_CHANGED: u32 = FOCUS | ORDER | OVERVIEW | RESCAN;
 const WOKE: u32 = DESKTOP_CHANGED | DISPLAYS_CHANGED | INVALIDATE;
-const SLEEP: u32 = 102;
-const WAKE: u32 = 103;
 const REORDER: u32 = 808;
 
 const GLOBAL: u8 = 1;
@@ -158,8 +155,8 @@ const REQUIRED: u8 = 2;
 // Table order determines the status capability mask. Payload offsets are in bytes.
 struct Notice(u32, u8, Option<usize>, u32);
 static NOTICES: &[Notice] = &[
-    Notice(SLEEP, 0, None, FOCUS),
-    Notice(WAKE, 0, None, WOKE),
+    Notice(102, 0, None, FOCUS | DISPLAYS_CHANGED), // sleep
+    Notice(103, 0, None, WOKE),
     Notice(804, REQUIRED, Some(0), MEMBERSHIP | DESTROYED),
     Notice(806, REQUIRED, Some(0), GEOMETRY),
     Notice(807, REQUIRED, Some(0), GEOMETRY | RESIZED),
@@ -190,9 +187,6 @@ extern "C" fn callback(event: u32, data: *mut c_void, len: usize, context: *mut 
 extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, context: *mut c_void) {
     let &Notice(_, _, offset, flags) = unsafe { &*context.cast::<Notice>() };
     let Some(offset) = offset else {
-        if matches!(event, SLEEP | WAKE) {
-            SLEEPING.store(event == SLEEP, Ordering::Release);
-        }
         return request(flags);
     };
     let id = (!data.is_null() && len >= offset + 4)
@@ -230,11 +224,13 @@ extern "C" fn global_callback(event: u32, data: *mut c_void, len: usize, context
 
 unsafe extern "C-unwind" fn display_changed(
     _: u32,
-    _: CGDisplayChangeSummaryFlags,
+    flags: CGDisplayChangeSummaryFlags,
     _: *mut c_void,
 ) {
     // A position-only move queued with the previous display seed may be discarded.
-    request(WOKE);
+    if !flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
+        request(WOKE);
+    }
 }
 
 unsafe extern "C-unwind" fn drain_events(
@@ -340,12 +336,8 @@ impl Notifications {
             guard.activation = std::ptr::null_mut();
             eprintln!("riftborders: front-app observer unavailable ({status})");
         }
-        let mut sleep = 0;
         for (index, event) in NOTICES.iter().enumerate() {
             let bit = 1 << index;
-            if matches!(event.0, SLEEP | WAKE) {
-                sleep |= bit;
-            }
             match subscription(event, true) {
                 0 => guard.registered |= bit,
                 status if event.1 & REQUIRED != 0 => {
@@ -357,10 +349,6 @@ impl Notifications {
                 }
                 _ => {}
             }
-        }
-        // Never suppress sleep without the matching wake notification.
-        if guard.registered & sleep != sleep {
-            guard.unregister(sleep);
         }
         let display = unsafe {
             CGDisplayRegisterReconfigurationCallback(Some(display_changed), std::ptr::null_mut())
@@ -433,15 +421,6 @@ impl Notifications {
         std::mem::swap(&mut self.tracked, &mut self.next);
         true
     }
-
-    fn unregister(&mut self, mask: u32) {
-        for (i, event) in NOTICES.iter().enumerate() {
-            if self.registered & mask & (1 << i) != 0 {
-                subscription(event, false);
-            }
-        }
-        self.registered &= !mask;
-    }
 }
 impl Drop for Notifications {
     fn drop(&mut self) {
@@ -457,12 +436,29 @@ impl Drop for Notifications {
             }
             SLSRequestNotificationsForWindows(*G_CONNECTION, std::ptr::null(), 0);
         }
-        self.unregister(u32::MAX);
+        for (i, event) in NOTICES.iter().enumerate() {
+            if self.registered & (1 << i) != 0 {
+                subscription(event, false);
+            }
+        }
     }
 }
 
-pub fn desktop_awake() -> bool {
-    !SLEEPING.load(Ordering::Acquire) && !LOCKED.load(Ordering::Acquire)
+pub fn desktop_awake(reconfigured: bool) -> bool {
+    // A display can wake without a matching unlock notification.
+    if reconfigured
+        && LOCKED.load(Ordering::Acquire)
+        && let Some(session) = CGSessionCopyCurrentDictionary()
+    {
+        let session = unsafe { CFRetained::cast_unchecked::<super::Dictionary>(session) };
+        let locked = session
+            .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
+            .and_then(|value| value.downcast::<CFBoolean>().ok())
+            .is_some_and(|value| value.as_bool());
+        LOCKED.store(locked, Ordering::Release);
+    }
+    !LOCKED.load(Ordering::Acquire)
+        && super::displays::with_displays(|displays| !displays.is_empty())
 }
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -519,11 +515,7 @@ unsafe extern "C-unwind" fn changed(
     let locked = *name == *CFString::from_static_str(LOCK);
     let flags = if locked || *name == *CFString::from_static_str(UNLOCK) {
         LOCKED.store(locked, Ordering::Release);
-        if locked {
-            FOCUS
-        } else {
-            FOCUS | ORDER | RESCAN | OVERVIEW
-        }
+        if locked { FOCUS } else { DESKTOP_CHANGED }
     } else {
         APPEARANCE
     };
